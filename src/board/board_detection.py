@@ -1,0 +1,233 @@
+"""
+FairStrike - board_detection.py
+Automatic board detection (classical OpenCV): grayscale -> blur -> Canny -> morphology ->
+contours -> polygon approximation -> rectangularity/aspect ratio, plus wood-colour mask.
+
+LIMITATIONS (honest):
+- The outer panel, table, or rectangles inside the board can cause confusion.
+- Confidence is a heuristic score, not an accuracy percentage.
+- When detection is unreliable, use manual corner selection (board_selection.py).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from src.board.board_calibration import order_corners
+
+MAX_WORKING_SIDE = 640
+MIN_ACCEPT_SCORE = 0.65
+MIN_CANDIDATE_AREA_RATIO = 0.035
+MIN_WOOD_FRACTION = 0.50
+
+
+@dataclass
+class BoardDetection:
+    """Result of board detection."""
+
+    found: bool
+    corners: Optional[np.ndarray]  # (4,2) ordered, original frame coordinates
+    confidence: float
+    method: str
+    message: str
+
+
+def _wood_mask(bgr: np.ndarray) -> np.ndarray:
+    """Mask of wooden/beige board-like colour (HSV)."""
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (5, 10, 90), (35, 255, 255))
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+    return cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
+
+
+def _edge_mask(bgr: np.ndarray) -> np.ndarray:
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(blurred, 50, 150)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    return cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=2)
+
+
+def _side_lengths(quad: np.ndarray) -> List[float]:
+    return [float(np.linalg.norm(quad[i] - quad[(i + 1) % 4])) for i in range(4)]
+
+
+def _squareness(quad: np.ndarray) -> float:
+    s = _side_lengths(quad)
+    width, height = (s[0] + s[2]) / 2, (s[1] + s[3]) / 2
+    return min(width, height) / max(width, height) if max(width, height) > 0 else 0.0
+
+
+def _quad_from_contour(contour: np.ndarray) -> Optional[np.ndarray]:
+    """Convert a contour to a 4-corner shape (approxPolyDP, otherwise minAreaRect)."""
+    perimeter = cv2.arcLength(contour, True)
+    approx = cv2.approxPolyDP(contour, 0.02 * perimeter, True)
+    if len(approx) == 4 and cv2.isContourConvex(approx):
+        return approx.reshape(4, 2).astype(np.float32)
+    box = cv2.boxPoints(cv2.minAreaRect(contour))
+    rect_area = cv2.contourArea(box)
+    if rect_area > 0 and cv2.contourArea(contour) / rect_area > 0.85:
+        return box.astype(np.float32)
+    return None
+
+
+def _score_quad(quad: np.ndarray, contour: np.ndarray, wood: np.ndarray, image_area: float) -> float:
+    area = cv2.contourArea(quad)
+    ratio = area / image_area
+    if ratio < MIN_CANDIDATE_AREA_RATIO or ratio > 0.95:
+        return 0.0
+    squareness = _squareness(quad)
+    if squareness < 0.6:
+        return 0.0
+    rectangularity = min(1.0, cv2.contourArea(contour) / area) if area > 0 else 0.0
+    mask = np.zeros(wood.shape, np.uint8)
+    cv2.fillConvexPoly(mask, quad.astype(np.int32), 255)
+    wood_fraction = float((wood[mask > 0] > 0).mean()) if mask.any() else 0.0
+    # A neat red/background panel is still a rectangle. Require actual wood-like colour
+    # so shape alone cannot promote it to a board candidate.
+    if wood_fraction < MIN_WOOD_FRACTION:
+        return 0.0
+    return 0.45 * rectangularity + 0.30 * squareness + 0.25 * wood_fraction
+
+
+def _best_quad(mask: np.ndarray, wood: np.ndarray, mode: int) -> Tuple[float, Optional[np.ndarray]]:
+    contours, _ = cv2.findContours(mask, mode, cv2.CHAIN_APPROX_SIMPLE)
+    image_area = float(mask.shape[0] * mask.shape[1])
+    best_score, best_quad = 0.0, None
+    for contour in contours:
+        if cv2.contourArea(contour) < MIN_CANDIDATE_AREA_RATIO * image_area:
+            continue
+        quad = _quad_from_contour(contour)
+        if quad is None:
+            continue
+        score = _score_quad(quad, contour, wood, image_area)
+        if score > best_score:
+            best_score, best_quad = score, quad
+    return best_score, best_quad
+
+
+def _line_intersection(first: np.ndarray, second: np.ndarray) -> Optional[np.ndarray]:
+    """Intersection of two (x1, y1, x2, y2) lines, or None when nearly parallel."""
+    p = first[:2].astype(np.float64)
+    r = first[2:].astype(np.float64) - p
+    q = second[:2].astype(np.float64)
+    s = second[2:].astype(np.float64) - q
+    denominator = float(np.cross(r, s))
+    if abs(denominator) < 1e-6:
+        return None
+    return (p + r * (np.cross(q - p, s) / denominator)).astype(np.float32)
+
+
+def _refine_outer_edges(frame: np.ndarray, candidate: np.ndarray) -> Optional[np.ndarray]:
+    """Extend a board-like inner contour to nearby, edge-supported outer board lines.
+
+    Digital board frames often have an outer wooden border around a clearly detected
+    inner playing rectangle. Hough segments let us recover that border without adding
+    a fixed pixel padding, which would distort boards at other image sizes.
+    """
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 50, 150)
+    lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=20,
+                            minLineLength=max(25, int(min(frame.shape[:2]) * 0.07)), maxLineGap=15)
+    if lines is None:
+        return None
+
+    corners = order_corners(candidate)
+    centre = corners.mean(axis=0)
+    selected = []
+    for index in range(4):
+        start = corners[index]
+        end = corners[(index + 1) % 4]
+        direction = end - start
+        length = float(np.linalg.norm(direction))
+        if length < 1:
+            return None
+        direction /= length
+        outward = np.array([-direction[1], direction[0]], dtype=np.float32)
+        if np.dot(outward, (start + end) / 2 - centre) < 0:
+            outward *= -1
+
+        candidates = []
+        midpoint = (start + end) / 2
+        for raw_line in lines[:, 0]:
+            line = raw_line.astype(np.float32)
+            segment = line[2:] - line[:2]
+            segment_length = float(np.linalg.norm(segment))
+            if segment_length == 0:
+                continue
+            segment /= segment_length
+            if abs(float(np.cross(direction, segment))) > 0.18:
+                continue
+            line_midpoint = (line[:2] + line[2:]) / 2
+            offset = float(np.dot(line_midpoint - midpoint, outward))
+            if not 0 <= offset <= 25:
+                continue
+            projection = [float(np.dot(point - start, direction)) for point in (line[:2], line[2:])]
+            if max(projection) < -25 or min(projection) > length + 25:
+                continue
+            candidates.append((offset, segment_length, line))
+        if not candidates:
+            return None
+        # Use the furthest supported outer edge in the narrow band around this side.
+        selected.append(max(candidates, key=lambda item: (item[0], item[1]))[2])
+
+    refined = np.array([
+        _line_intersection(selected[index - 1], selected[index])
+        for index in range(4)
+    ], dtype=np.float32)
+    if any(point is None for point in refined) or not cv2.isContourConvex(refined.reshape(-1, 1, 2)):
+        return None
+    candidate_area = cv2.contourArea(corners)
+    refined_area = cv2.contourArea(refined)
+    if candidate_area <= 0 or not candidate_area <= refined_area <= candidate_area * 1.8:
+        return None
+    return order_corners(refined)
+
+
+def detect_board(frame: np.ndarray) -> BoardDetection:
+    """Find the board in a frame. Result has found/corners/confidence/method/message."""
+    if frame is None or frame.size == 0:
+        return BoardDetection(False, None, 0.0, "none", "The frame is empty.")
+
+    height, width = frame.shape[:2]
+    scale = min(1.0, MAX_WORKING_SIDE / max(height, width))
+    small = cv2.resize(frame, None, fx=scale, fy=scale) if scale < 1.0 else frame
+
+    wood = _wood_mask(small)
+    options = [
+        ("wood_color", wood, cv2.RETR_EXTERNAL),
+        ("edges", _edge_mask(small), cv2.RETR_LIST),
+    ]
+    best_score, best_quad, best_method = 0.0, None, "none"
+    for method, mask, mode in options:
+        score, quad = _best_quad(mask, wood, mode)
+        if quad is not None and score > best_score:
+            best_score, best_quad, best_method = score, quad, method
+
+    if best_quad is not None:
+        refined = _refine_outer_edges(small, best_quad)
+        if refined is not None:
+            contour = refined.astype(np.int32).reshape(-1, 1, 2)
+            refined_score = _score_quad(refined, contour, wood, float(small.shape[0] * small.shape[1]))
+            # Keep the original candidate unless the expanded boundary has equally
+            # convincing wood and geometry evidence.
+            if refined_score >= max(MIN_ACCEPT_SCORE, best_score - 0.08):
+                best_score, best_quad = refined_score, refined
+
+    if best_quad is None or best_score < MIN_ACCEPT_SCORE:
+        return BoardDetection(
+            False, None, best_score, best_method,
+            "The board could not be detected reliably. Please enter the corners manually.",
+        )
+
+    corners = order_corners(best_quad / scale)
+    return BoardDetection(
+        True, corners, round(best_score, 3), best_method,
+        "Board candidate found (heuristic score, not accuracy). Please verify it in the preview.",
+    )
+

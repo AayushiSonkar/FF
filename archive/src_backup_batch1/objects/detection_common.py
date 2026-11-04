@@ -1,0 +1,138 @@
+"""
+FairStrike - detection_common.py
+Shared helpers for striker and coin detection (avoids duplicated logic).
+
+All coordinates are in the "board view": the square top-down image after calibration.
+These are prototype parameters, not measurements of a physical board.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import List, Sequence, Tuple
+
+import cv2
+import numpy as np
+
+KIND_STRIKER = "striker"
+KIND_COIN_BLACK = "coin_black"
+KIND_COIN_WHITE = "coin_white"
+KIND_QUEEN = "queen"
+
+Point = Tuple[float, float]
+
+
+@dataclass(frozen=True)
+class Detection:
+    """A detected object. Confidence is a heuristic score (0..1), not an accuracy."""
+
+    kind: str
+    center: Point
+    radius: float
+    confidence: float
+
+    @property
+    def group(self) -> str:
+        """For the tracker: 'striker' or 'coin'."""
+        return "striker" if self.kind == KIND_STRIKER else "coin"
+
+
+@dataclass(frozen=True)
+class CircleCandidate:
+    center: Point
+    radius: float
+    edge_support: float  # 0..1: fraction of circle perimeter points that lie on an edge
+
+
+@dataclass(frozen=True)
+class ColorStats:
+    hue: float
+    saturation: float
+    value: float
+    red_fraction: float
+
+
+def distance(a: Point, b: Point) -> float:
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def edge_support(edges: np.ndarray, center: Point, radius: float, samples: int = 48) -> float:
+    """Fraction of the circle perimeter that lies on edge pixels."""
+    height, width = edges.shape[:2]
+    hits = 0
+    for i in range(samples):
+        angle = 2.0 * math.pi * i / samples
+        x = int(round(center[0] + radius * math.cos(angle)))
+        y = int(round(center[1] + radius * math.sin(angle)))
+        if 0 <= x < width and 0 <= y < height and edges[y, x] > 0:
+            hits += 1
+    return hits / samples
+
+
+def find_circle_candidates(
+    board_bgr: np.ndarray, min_radius: int, max_radius: int, param2: int = 16
+) -> List[CircleCandidate]:
+    """Candidates from HoughCircles, each with an edge-support score (used for filtering)."""
+    gray = cv2.cvtColor(board_bgr, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 1.5)
+    edges = cv2.Canny(blurred, 50, 130)
+    edges = cv2.dilate(edges, np.ones((3, 3), np.uint8))
+
+    circles = cv2.HoughCircles(
+        blurred,
+        cv2.HOUGH_GRADIENT,
+        dp=1.2,
+        minDist=max(4, min_radius),
+        param1=100,
+        param2=param2,
+        minRadius=int(min_radius),
+        maxRadius=int(max_radius),
+    )
+    if circles is None:
+        return []
+
+    candidates = []
+    for x, y, r in circles[0]:
+        center = (float(x), float(y))
+        candidates.append(CircleCandidate(center, float(r), edge_support(edges, center, float(r))))
+    return candidates
+
+
+def circle_color_stats(board_bgr: np.ndarray, center: Point, radius: float, shrink: float = 0.6) -> ColorStats:
+    """HSV summary inside the circle (slightly shrunk)."""
+    hsv = cv2.cvtColor(board_bgr, cv2.COLOR_BGR2HSV)
+    mask = np.zeros(hsv.shape[:2], np.uint8)
+    cv2.circle(mask, (int(round(center[0])), int(round(center[1]))), max(1, int(radius * shrink)), 255, -1)
+    pixels = hsv[mask > 0]
+    if pixels.size == 0:
+        return ColorStats(0.0, 0.0, 0.0, 0.0)
+    h, s, v = pixels[:, 0], pixels[:, 1], pixels[:, 2]
+    red = ((h < 10) | (h > 165)) & (s > 90) & (v > 70)
+    return ColorStats(float(np.median(h)), float(s.mean()), float(v.mean()), float(red.mean()))
+
+
+def is_inside_board(center: Point, radius: float, board_size: int, margin: float = 0.0) -> bool:
+    return (
+        center[0] - radius >= margin
+        and center[1] - radius >= margin
+        and center[0] + radius <= board_size - margin
+        and center[1] + radius <= board_size - margin
+    )
+
+
+def is_near_any(center: Point, points: Sequence[Point], limit: float) -> bool:
+    return any(distance(center, p) <= limit for p in points)
+
+
+def radius_score(radius: float, expected: float) -> float:
+    return max(0.0, 1.0 - abs(radius - expected) / expected)
+
+
+def suppress_duplicates(detections: Sequence[Detection], min_gap: float) -> List[Detection]:
+    """Keep only the highest-confidence circle among nearby duplicates."""
+    kept: List[Detection] = []
+    for det in sorted(detections, key=lambda d: d.confidence, reverse=True):
+        if all(distance(det.center, k.center) >= min_gap for k in kept):
+            kept.append(det)
+    return kept

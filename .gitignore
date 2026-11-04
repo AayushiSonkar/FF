@@ -1,0 +1,23 @@
+.venv/
+venv/
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+.env
+*.json.key
+serviceAccountKey*.json
+firebase-credentials*.json
+
+data/games/*
+!data/games/.gitkeep
+
+.vscode/
+.DS_Store
+Thumbs.db
+
+.streamlit/secrets.toml
+
+# Local pre-change project archives (may contain user data)
+/project_backups/

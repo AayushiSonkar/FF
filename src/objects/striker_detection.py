@@ -1,0 +1,80 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import List, Optional
+
+import numpy as np
+
+from src.board.board_calibration import pocket_centers, pocket_radius
+from src.objects.detection_common import (
+    KIND_STRIKER,
+    Detection,
+    Point,
+    distance,
+    find_circle_candidates,
+    is_inside_board,
+    is_near_any,
+    circle_color_stats,
+    radius_score,
+)
+
+
+@dataclass(frozen=True)
+class StrikerParams:
+    """Values in board-view pixels (600x600). Prototype values."""
+
+    min_radius: int = 19            # coins on the real board measure up to r = 18, the striker r = 21
+    max_radius: int = 28
+    expected_radius: float = 21.5   # measured on a real digital-board frame (600 x 600 board view)
+    min_edge_support: float = 0.55
+    min_confidence: float = 0.45
+    temporal_bonus: float = 0.10
+    temporal_distance: float = 60.0
+
+
+@dataclass
+class StrikerResult:
+    """Structured striker detection result."""
+
+    best: Optional[Detection]
+    candidates: List[Detection] = field(default_factory=list)
+    source: str = "none"  # "auto", "manual", "none"
+    message: str = ""
+
+
+def striker_from_manual(center: Point, radius: float = 20.0) -> Detection:
+    """Manual fallback: the user supplied the striker position."""
+    return Detection(KIND_STRIKER, (float(center[0]), float(center[1])), float(radius), 1.0)
+
+
+def detect_striker(
+    board_bgr: np.ndarray,
+    params: StrikerParams = StrikerParams(),
+    previous_center: Optional[Point] = None,
+) -> StrikerResult:
+    """Find the striker in the board view."""
+    size = board_bgr.shape[1]
+    pockets = pocket_centers(size)
+    pocket_limit = pocket_radius(size) * 1.5
+
+    detections: List[Detection] = []
+    for cand in find_circle_candidates(board_bgr, params.min_radius, params.max_radius):
+        if cand.edge_support < params.min_edge_support:
+            continue
+        if not is_inside_board(cand.center, cand.radius, size):
+            continue
+        if is_near_any(cand.center, pockets, pocket_limit):
+            continue
+        if circle_color_stats(board_bgr, cand.center, cand.radius).red_fraction >= 0.5:
+            continue  # a red disc is the queen, never the striker
+        confidence = 0.6 * cand.edge_support + 0.4 * radius_score(cand.radius, params.expected_radius)
+        if previous_center is not None and distance(cand.center, previous_center) <= params.temporal_distance:
+            confidence += params.temporal_bonus
+        confidence = min(1.0, confidence)
+        if confidence >= params.min_confidence:
+            detections.append(Detection(KIND_STRIKER, cand.center, cand.radius, round(confidence, 3)))
+
+    detections.sort(key=lambda d: d.confidence, reverse=True)
+    if not detections:
+        return StrikerResult(None, [], "none", "Striker not found (detection is not perfect and may miss it).")
+    return StrikerResult(detections[0], detections, "auto", "Striker found (heuristic confidence).")

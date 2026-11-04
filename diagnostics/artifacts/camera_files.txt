@@ -1,0 +1,1305 @@
+﻿
+===== src\camera\phone_camera.py =====
+
+"""
+FairStrike - phone_camera.py
+Low-level OpenCV video source (laptop webcam, a phone exposed as a Windows webcam, or a network URL).
+
+Important facts (no fake claims):
+- FairStrike does NOT create the phone-to-PC connection. A phone camera app (for example the free
+  DroidCam) must first expose the phone as a Windows webcam (or as a network stream).
+- OpenCV can report a device as "opened" while still delivering no frames. Therefore every
+  source is only treated as working after a real frame has been received.
+- No single Windows backend works for every device, so several backends are tried.
+
+Creating a PhoneCamera never opens a camera. The camera opens only when open() is called.
+"""
+
+from __future__ import annotations
+
+import os
+
+# Optional OpenCV setting for the Windows Media Foundation (MSMF) backend. Some virtual cameras
+# fail to deliver frames while MSMF hardware transforms are enabled. This must be set BEFORE
+# OpenCV is imported, and an existing user value is never overridden.
+os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
+
+import time  # noqa: E402
+from dataclasses import dataclass  # noqa: E402
+from typing import Callable, List, Optional, Tuple, Union  # noqa: E402
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+
+Source = Union[int, str]
+CaptureFactory = Callable[[Source, Optional[int]], "cv2.VideoCapture"]
+SleepFunction = Callable[[float], None]
+
+
+@dataclass(frozen=True)
+class Backend:
+    """A capture backend. `api=None` means OpenCV's default selection."""
+
+    name: str
+    api: Optional[int]
+
+
+BACKEND_MSMF = Backend("Media Foundation (MSMF)", cv2.CAP_MSMF)
+BACKEND_DSHOW = Backend("DirectShow", cv2.CAP_DSHOW)
+BACKEND_FFMPEG = Backend("FFmpeg (network stream)", cv2.CAP_FFMPEG)
+BACKEND_DEFAULT = Backend("OpenCV default", None)
+
+
+def candidate_backends(source: Source, is_windows: Optional[bool] = None) -> List[Backend]:
+    """Backends to try for a source, in order. Nothing is forced blindly."""
+    if isinstance(source, str):
+        return [BACKEND_FFMPEG, BACKEND_DEFAULT]
+    windows = (os.name == "nt") if is_windows is None else is_windows
+    if windows:
+        return [BACKEND_MSMF, BACKEND_DSHOW, BACKEND_DEFAULT]
+    return [BACKEND_DEFAULT]
+
+
+def default_capture_factory(source: Source, api: Optional[int]) -> "cv2.VideoCapture":
+    """Create a cv2.VideoCapture with the given backend (or the default one)."""
+    if api is None:
+        return cv2.VideoCapture(source)
+    return cv2.VideoCapture(source, api)
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    """Outcome of testing one source with one backend."""
+
+    source: Source
+    backend_name: str
+    opened: bool
+    frame_received: bool
+    width: int = 0
+    height: int = 0
+    message: str = ""
+
+
+class PhoneCamera:
+    """One OpenCV capture: open / read / release."""
+
+    def __init__(
+        self,
+        source: Source = 0,
+        backend: Optional[Backend] = None,
+        capture_factory: Optional[CaptureFactory] = None,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+    ) -> None:
+        self.source = source
+        self.backend = backend or BACKEND_DEFAULT
+        self._factory = capture_factory or default_capture_factory
+        self._width = width
+        self._height = height
+        self._capture = None
+
+    def open(self) -> bool:
+        """Try to open the source. Returns False on failure (never raises).
+
+        True only means the device opened. It does NOT prove that frames arrive.
+        """
+        self.release()
+        try:
+            capture = self._factory(self.source, self.backend.api)
+        except Exception:
+            self._capture = None
+            return False
+
+        if capture is None or not capture.isOpened():
+            if capture is not None:
+                capture.release()
+            self._capture = None
+            return False
+
+        try:
+            if self._width:
+                capture.set(cv2.CAP_PROP_FRAME_WIDTH, self._width)
+            if self._height:
+                capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self._height)
+        except Exception:
+            pass
+        self._capture = capture
+        return True
+
+    def is_opened(self) -> bool:
+        return self._capture is not None and self._capture.isOpened()
+
+    def read(self) -> Tuple[bool, Optional[np.ndarray]]:
+        """Return (success, frame). Never raises."""
+        if not self.is_opened():
+            return False, None
+        try:
+            ok, frame = self._capture.read()
+        except Exception:
+            return False, None
+        if not ok or frame is None or getattr(frame, "size", 0) == 0:
+            return False, None
+        return True, frame
+
+    def read_first_frame(
+        self, attempts: int = 5, delay: float = 0.1, sleep: SleepFunction = time.sleep
+    ) -> Optional[np.ndarray]:
+        """Try several reads (cameras need a moment to warm up). None if no frame ever arrives."""
+        for attempt in range(max(1, attempts)):
+            ok, frame = self.read()
+            if ok:
+                return frame
+            if attempt < attempts - 1:
+                sleep(delay)
+        return None
+
+    def release(self) -> None:
+        """Release the camera. Calling it twice is safe."""
+        capture, self._capture = self._capture, None
+        if capture is not None:
+            try:
+                capture.release()
+            except Exception:
+                pass
+
+
+def probe_source(
+    source: Source,
+    backend: Backend,
+    capture_factory: Optional[CaptureFactory] = None,
+    attempts: int = 5,
+    delay: float = 0.1,
+    sleep: SleepFunction = time.sleep,
+) -> ProbeResult:
+    """Open a source with one backend, try to read a frame, and ALWAYS release it again."""
+    camera = PhoneCamera(source, backend, capture_factory)
+    try:
+        if not camera.open():
+            return ProbeResult(source, backend.name, False, False, message="Device could not be opened.")
+        frame = camera.read_first_frame(attempts, delay, sleep)
+        if frame is None:
+            return ProbeResult(source, backend.name, True, False,
+                               message="Device opened, but no frame was received.")
+        height, width = frame.shape[:2]
+        return ProbeResult(source, backend.name, True, True, width, height, "Frame received.")
+    finally:
+        camera.release()
+
+===== src\camera\camera_manager.py =====
+
+"""
+FairStrike - camera_manager.py
+High-level camera control: detect cameras, start (with backend fallback), read frames, release.
+
+Rules this module follows:
+- Importing it or creating a CameraManager never opens a camera.
+- A camera counts as "working" only after a real frame has been received.
+- The caller chooses the source (index or URL); no index is assumed to be the right one.
+- Device names are NOT invented: OpenCV does not reliably report them.
+
+Diagnostic tool (run from the project root):  python -m src.camera.camera_manager
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import List, Optional, Sequence, Union
+
+import numpy as np
+
+from src import config
+from src.camera.phone_camera import (
+    Backend,
+    CaptureFactory,
+    PhoneCamera,
+    ProbeResult,
+    SleepFunction,
+    Source,
+    candidate_backends,
+    probe_source,
+)
+
+DEFAULT_SCAN_INDICES = (0, 1, 2, 3, 4)
+SOURCE_KIND_INDEX = "Windows camera (index)"
+SOURCE_KIND_URL = "Network camera URL"
+
+TROUBLESHOOTING_HINT = (
+    "Close other apps that may be using the camera (for example the Windows Camera app or a browser tab), "
+    "make sure the phone camera app is connected and started, then try again. "
+    "For a detailed report run: python -m src.camera.camera_manager"
+)
+
+
+def parse_source(text: Union[str, int, None]) -> Source:
+    """'1' -> index 1; 'http://...' -> URL string; empty/None -> config.CAMERA_INDEX (default only)."""
+    if text is None:
+        return config.CAMERA_INDEX
+    if isinstance(text, int):
+        return text
+    cleaned = text.strip()
+    if cleaned == "":
+        return config.CAMERA_INDEX
+    if cleaned.isdigit():
+        return int(cleaned)
+    return cleaned
+
+
+def source_kind(source: Source) -> str:
+    return SOURCE_KIND_URL if isinstance(source, str) else SOURCE_KIND_INDEX
+
+
+@dataclass
+class CameraScanEntry:
+    """Scan result for one camera index (all backends that were tried)."""
+
+    index: int
+    probes: List[ProbeResult] = field(default_factory=list)
+
+    @property
+    def opened(self) -> bool:
+        return any(p.opened for p in self.probes)
+
+    @property
+    def frame_ok(self) -> bool:
+        return any(p.frame_received for p in self.probes)
+
+    @property
+    def best_probe(self) -> Optional[ProbeResult]:
+        return next((p for p in self.probes if p.frame_received), None)
+
+    @property
+    def status(self) -> str:
+        """Honest status text. 'Available' is never used unless a frame was received."""
+        best = self.best_probe
+        if best is not None:
+            return f"Frame received ({best.backend_name}, {best.width}x{best.height})"
+        if self.opened:
+            tried = ", ".join(p.backend_name for p in self.probes if p.opened)
+            return f"Device opens ({tried}) but NO frame received"
+        return "Not available"
+
+
+def scan_cameras(
+    indices: Sequence[int] = DEFAULT_SCAN_INDICES,
+    capture_factory: Optional[CaptureFactory] = None,
+    attempts: int = 5,
+    delay: float = 0.1,
+    sleep: SleepFunction = time.sleep,
+    is_windows: Optional[bool] = None,
+) -> List[CameraScanEntry]:
+    """
+    Test camera indices one by one. Each probe opens the camera, tries to read a frame and
+    releases it immediately, so no camera handle stays open.
+    For every index the backends are tried in order until one delivers a frame.
+    """
+    entries: List[CameraScanEntry] = []
+    for index in indices:
+        entry = CameraScanEntry(index)
+        for backend in candidate_backends(index, is_windows):
+            result = probe_source(index, backend, capture_factory, attempts, delay, sleep)
+            entry.probes.append(result)
+            if result.frame_received:
+                break
+        entries.append(entry)
+    return entries
+
+
+class CameraManager:
+    """Owns one camera for its lifetime: start -> read_frame -> release."""
+
+    def __init__(
+        self,
+        source: Union[str, int, None] = None,
+        backend: Optional[Backend] = None,
+        capture_factory: Optional[CaptureFactory] = None,
+        attempts: int = 5,
+        delay: float = 0.1,
+        sleep: SleepFunction = time.sleep,
+    ) -> None:
+        self.source: Source = parse_source(source)
+        self.requested_backend = backend
+        self._factory = capture_factory
+        self._attempts = attempts
+        self._delay = delay
+        self._sleep = sleep
+        self._camera: Optional[PhoneCamera] = None
+        self.backend_name: str = ""
+        self.first_frame: Optional[np.ndarray] = None
+        self.last_error: str = ""
+        self.frames_read: int = 0
+
+    @property
+    def is_running(self) -> bool:
+        return self._camera is not None and self._camera.is_opened()
+
+    def start(self) -> bool:
+        """
+        Start the camera. Returns True ONLY if a real frame was received.
+        If no backend is requested, all candidate backends are tried in order.
+        """
+        self.release()
+        backends = [self.requested_backend] if self.requested_backend else candidate_backends(self.source)
+        failures: List[str] = []
+        for backend in backends:
+            camera = PhoneCamera(self.source, backend, self._factory)
+            if not camera.open():
+                failures.append(f"{backend.name}: could not open")
+                continue
+            frame = camera.read_first_frame(self._attempts, self._delay, self._sleep)
+            if frame is None:
+                camera.release()
+                failures.append(f"{backend.name}: opened but no frame received")
+                continue
+            self._camera, self.backend_name, self.first_frame = camera, backend.name, frame
+            self.last_error = ""
+            return True
+        self.last_error = (
+            f"No frame could be received from source '{self.source}'. Tried: "
+            + "; ".join(failures) + ". " + TROUBLESHOOTING_HINT
+        )
+        return False
+
+    def read_frame(self) -> Optional[np.ndarray]:
+        """Return one BGR frame, or None (with last_error set)."""
+        if self._camera is None:
+            self.last_error = "The camera is not running."
+            return None
+        ok, frame = self._camera.read()
+        if not ok:
+            self.last_error = "No frame received from the camera (it may have been disconnected)."
+            return None
+        self.frames_read += 1
+        return frame
+
+    def capture_once(self) -> Optional[np.ndarray]:
+        """Start, take one real frame, and release again (even on errors)."""
+        try:
+            if not self.start():
+                return None
+            return self.first_frame
+        finally:
+            self.release()
+
+    def release(self) -> None:
+        camera, self._camera = self._camera, None
+        if camera is not None:
+            camera.release()
+
+    def __enter__(self) -> "CameraManager":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
+
+
+def format_scan_report(entries: Sequence[CameraScanEntry]) -> str:
+    lines = ["Index | Backend                  | Opened | Frame | Size", "-" * 62]
+    for entry in entries:
+        for probe in entry.probes:
+            size = f"{probe.width}x{probe.height}" if probe.frame_received else "-"
+            lines.append(f"{entry.index:<5} | {probe.backend_name:<24} | {str(probe.opened):<6} | "
+                         f"{str(probe.frame_received):<5} | {size}")
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    import os
+
+    print("FairStrike camera diagnostic (no camera stays open after this finishes)")
+    print("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS =", os.environ.get("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS"))
+    scan = scan_cameras()
+    print(format_scan_report(scan))
+    print()
+    for item in scan:
+        print(f"Camera index {item.index}: {item.status}")
+
+===== src\camera\camera_probe.py =====
+
+"""
+FairStrike - diagnostics/camera_probe.py
+STANDALONE camera root-cause probe. It imports NOTHING from the FairStrike project, so it cannot be
+affected by FairStrike code. It runs the same raw OpenCV test in different situations and prints a table:
+
+  A  fresh process, main thread,   MSMF hardware transforms OFF   (same as the one-liner that worked)
+  B  fresh process, worker thread, MSMF hardware transforms OFF
+  C  fresh process, main thread,   OpenCV default environment
+  D  THIS process (inside Streamlit when run with streamlit), index only
+  E  THIS process, but camera 0 is opened and released first (like the FairStrike scan)
+
+Comparing the rows shows whether the failure comes from the thread, the environment variable, the
+Streamlit process itself, or the order of opening cameras.
+
+Usage (Windows, project root, .venv active, Windows Camera app closed, DroidCam client connected):
+  python diagnostics/camera_probe.py --index 1
+  python -m streamlit run diagnostics/camera_probe.py
+
+It only opens/reads/releases cameras and lists running process names (read-only). No network access,
+no downloads, no credentials. Delete the folder when you no longer need it.
+"""
+
+import json
+import os
+import sys
+import threading
+import time
+
+HW_VARIABLE = "OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS"
+
+
+def _arg(name, default=None):
+    if name in sys.argv:
+        position = sys.argv.index(name)
+        if position + 1 < len(sys.argv):
+            return sys.argv[position + 1]
+    return default
+
+
+# The environment variable must be set BEFORE OpenCV is imported.
+if "--raw" in sys.argv:
+    if _arg("--hw", "0") == "unset":
+        os.environ.pop(HW_VARIABLE, None)
+    else:
+        os.environ[HW_VARIABLE] = _arg("--hw", "0")
+else:
+    os.environ.setdefault(HW_VARIABLE, "0")  # same as FairStrike does
+
+
+BACKENDS = {"msmf": "CAP_MSMF", "directshow": "CAP_DSHOW", "default": "CAP_ANY"}
+
+
+def raw_probe(index, backend_name, open_zero_first=False, attempts=15, delay=0.2):
+    """Open a camera, read frames, release. Returns a dict (never raises)."""
+    import cv2
+
+    api = getattr(cv2, BACKENDS[backend_name])
+    result = {
+        "opened": False, "first_read": False, "frame": False, "shape": "-", "reads": 0, "seconds": 0.0,
+        "thread": threading.current_thread().name, "hw_env": os.environ.get(HW_VARIABLE), "cv2": cv2.__version__,
+        "error": "",
+    }
+    started = time.perf_counter()
+    try:
+        if open_zero_first:
+            zero = cv2.VideoCapture(0, api)
+            zero.read()
+            zero.release()
+        capture = cv2.VideoCapture(index, api)
+        try:
+            result["opened"] = bool(capture.isOpened())
+            if result["opened"]:
+                for number in range(1, attempts + 1):
+                    ok, frame = capture.read()
+                    result["reads"] = number
+                    if number == 1:
+                        result["first_read"] = bool(ok)
+                    if ok and frame is not None and frame.size:
+                        result["frame"], result["shape"] = True, "x".join(str(v) for v in frame.shape[1::-1])
+                        break
+                    time.sleep(delay)
+        finally:
+            capture.release()
+    except Exception as error:  # report the exact exception type and text
+        result["error"] = f"{type(error).__name__}: {error}"
+    result["seconds"] = round(time.perf_counter() - started, 2)
+    return result
+
+
+def _in_thread(function, *args):
+    holder = {}
+    worker = threading.Thread(target=lambda: holder.update(function(*args)), name="worker-thread")
+    worker.start()
+    worker.join()
+    return holder
+
+
+def run_child(index, backend, hw, thread=False, zero_first=False):
+    """Run raw_probe in a FRESH python process and capture its JSON result and OpenCV messages (stderr)."""
+    import subprocess
+
+    command = [sys.executable, os.path.abspath(__file__), "--raw", "--index", str(index),
+               "--backend", backend, "--hw", hw]
+    if thread:
+        command.append("--thread")
+    if zero_first:
+        command.append("--zero-first")
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=90)
+    except Exception as error:
+        return {"error": f"{type(error).__name__}: {error}"}, ""
+    try:
+        data = json.loads(done.stdout.strip().splitlines()[-1])
+    except Exception:
+        data = {"error": "No result from child process: " + done.stdout.strip()[-200:]}
+    return data, done.stderr.strip()
+
+
+def collect_rows(index, backend):
+    rows = []
+    for label, kwargs in (
+        ("A fresh process, main thread, HW transforms off", dict(hw="0")),
+        ("B fresh process, worker thread, HW transforms off", dict(hw="0", thread=True)),
+        ("C fresh process, main thread, default environment", dict(hw="unset")),
+    ):
+        data, messages = run_child(index, backend, **kwargs)
+        rows.append((label, data, messages))
+    for label, zero_first in (("D THIS process, index only", False), ("E THIS process, camera 0 opened first", True)):
+        rows.append((label, raw_probe(index, backend, zero_first), "(OpenCV messages of this process appear in the terminal)"))
+    return rows
+
+
+def verdict(rows):
+    ok = {label[0]: bool(data.get("frame")) for label, data, _ in rows}
+    if ok.get("A") and not ok.get("D"):
+        reason = ("The camera works in a FRESH process but NOT inside this process. "
+                  "The problem is the long-running process state, not the camera or the driver.")
+        if ok.get("A") and not ok.get("B"):
+            reason = "A works but B (worker thread) fails: the problem is camera access from a non-main thread."
+        return reason
+    if not ok.get("A") and not ok.get("C"):
+        return "No row received a frame: the device is busy, disconnected or the phone app is not streaming."
+    if ok.get("D") and not ok.get("E"):
+        return "Opening camera 0 first breaks camera 1 in this process: the scan order matters."
+    if all(ok.values()):
+        return "Every row received a frame. The probe itself is fine, so the FairStrike app logic must be compared (send its files)."
+    return "Mixed result. Compare the rows: " + ", ".join(f"{k}={'frame' if v else 'no frame'}" for k, v in ok.items())
+
+
+def other_processes():
+    """Read-only list of running processes that could hold a camera (Windows 'tasklist')."""
+    if os.name != "nt":
+        return ["(process list is only available on Windows)"]
+    import subprocess
+
+    try:
+        text = subprocess.run(["tasklist"], capture_output=True, text=True, timeout=20).stdout
+    except Exception as error:
+        return [f"tasklist failed: {type(error).__name__}"]
+    keys = ("python", "droidcam", "windowscamera", "obs", "teams", "zoom", "skype", "camera")
+    return [line.split()[0] + " " + line.split()[1] for line in text.splitlines()[3:]
+            if line.strip() and any(k in line.lower() for k in keys)]
+
+
+def format_rows(rows):
+    lines = []
+    for label, data, messages in rows:
+        lines.append(f"{label}\n    opened={data.get('opened')} first_read={data.get('first_read')} "
+                     f"frame={data.get('frame')} size={data.get('shape')} reads={data.get('reads')} "
+                     f"seconds={data.get('seconds')} thread={data.get('thread')} hw_env={data.get('hw_env')}")
+        if data.get("error"):
+            lines.append(f"    error: {data['error']}")
+        if messages:
+            lines.append("    OpenCV messages: " + messages.replace("\n", " | ")[:600])
+    return "\n".join(lines)
+
+
+def run_streamlit():
+    import streamlit as st
+
+    st.set_page_config(page_title="Camera probe", layout="wide")
+    st.title("FairStrike camera probe (standalone)")
+    st.caption("Close the Windows Camera app first. Rows A-C run in fresh processes, D-E run inside THIS Streamlit process.")
+    index = int(st.number_input("Camera index", 0, 10, 1))
+    backend = st.selectbox("Backend", list(BACKENDS), index=0)
+    if st.button("Run probe"):
+        with st.spinner("Running the probe (can take up to a minute)..."):
+            rows = collect_rows(index, backend)
+        st.table([{"Row": label, "Opened": d.get("opened"), "First read": d.get("first_read"), "Frame": d.get("frame"),
+                   "Size": d.get("shape"), "Reads": d.get("reads"), "Seconds": d.get("seconds"),
+                   "Thread": d.get("thread"), "Error": d.get("error", "")} for label, d, _ in rows])
+        for label, _, messages in rows[:3]:
+            if messages:
+                st.code(f"{label}\n{messages}")
+        st.info(verdict(rows))
+        st.write("Running processes that could hold a camera (a listed app is only a possible holder):")
+        st.code("\n".join(other_processes()) or "none found")
+
+
+def main():
+    if "--raw" in sys.argv:
+        function = raw_probe
+        args = (int(_arg("--index", "1")), _arg("--backend", "msmf"), "--zero-first" in sys.argv)
+        print(json.dumps(_in_thread(function, *args) if "--thread" in sys.argv else function(*args)))
+        return
+    index, backend = int(_arg("--index", "1")), _arg("--backend", "msmf")
+    rows = collect_rows(index, backend)
+    print(f"Camera probe: index {index}, backend {backend}\n")
+    print(format_rows(rows))
+    print("\nVERDICT:", verdict(rows))
+    print("\nProcesses that could hold a camera (possible holders only):")
+    print("\n".join(other_processes()) or "none found")
+
+
+_inside_streamlit = False
+if "streamlit" in sys.modules and "--raw" not in sys.argv:  # already imported only when started by Streamlit
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        _inside_streamlit = get_script_run_ctx() is not None
+    except Exception:
+        _inside_streamlit = False
+
+if _inside_streamlit:
+    run_streamlit()
+elif __name__ == "__main__":
+    main()
+
+===== src\app\streamlit_app.py =====
+
+"""
+FairStrike - streamlit_app.py
+Streamlit user interface (MVP dashboard).
+
+Run from the project root:  python -m streamlit run src/app/streamlit_app.py
+
+Importing this module does not open a camera or contact Firebase.
+All such work happens inside main(), after the user presses a button.
+
+Camera safety: a camera is opened only inside a try/finally block (preview, live detection,
+single capture, test) and is always released again. No camera handle is kept between reruns.
+"""
+
+import sys
+import time
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+# Imported before cv2 on purpose: it sets an OpenCV environment option that must exist before cv2 loads.
+from src.camera import phone_camera  # noqa: E402,F401
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+import streamlit as st  # noqa: E402
+
+from src import config  # noqa: E402
+from src.board.board_calibration import BOARD_VIEW_SIZE, compute_calibration  # noqa: E402
+from src.board.board_capture import board_calibrated_path, save_board_frame, save_image  # noqa: E402
+from src.board.board_detection import detect_board  # noqa: E402
+from src.board.board_selection import draw_corners_preview, save_corners, validate_corners  # noqa: E402
+from src.camera.camera_manager import (  # noqa: E402
+    SOURCE_KIND_INDEX,
+    SOURCE_KIND_URL,
+    CameraManager,
+    parse_source,
+    scan_cameras,
+    source_kind,
+)
+from src.camera.phone_camera import candidate_backends  # noqa: E402
+from src.evidence.evidence_manager import list_evidence  # noqa: E402
+from src.firebase.firestore_manager import FirestoreManager  # noqa: E402
+from src.game_manager import create_game, list_game_ids, load_game  # noqa: E402
+from src.objects.detection_common import Detection  # noqa: E402
+from src.pipeline import FairStrikePipeline  # noqa: E402
+from src.rules.rule_engine import RuleEngine  # noqa: E402
+
+PAGES = [
+    "Home", "Start Game", "Camera/Board", "Calibration", "Live Detection",
+    "Shot Result", "Foul Result", "Evidence", "Game History", "Settings/About",
+]
+HONESTY_NOTE = (
+    "Prototype testing was performed using a simulated/digital carrom-board environment "
+    "because a physical board was not available."
+)
+PHONE_NOTE = (
+    "Phone camera software must first expose the phone as a Windows webcam. "
+    "FairStrike then selects that webcam through OpenCV. FairStrike does not create the phone-to-PC connection."
+)
+AUTO_BACKEND = "Auto (try all backends)"
+PREVIEW_MAX_FRAMES = 900
+PERSISTENT_KEYS = ("camera_kind", "camera_url", "camera_manual_index", "camera_select_index",
+                   "camera_backend_choice", "page")
+
+
+# ------------------------------------------------------------------ state
+def init_state() -> None:
+    defaults = {
+        "game": None, "frame": None, "frame_source": "", "detection": None,
+        "corner_defaults": None, "corner_version": 0, "calibration": None,
+        "pipeline": None, "last_result": None, "firestore": FirestoreManager(),
+        "scan_results": None, "camera_status": "Not tested", "preview_active": False,
+        "live_active": False, "capture_request": False, "camera_manual_index": config.CAMERA_INDEX,
+        "camera_url": "", "page": PAGES[0], "camera_kind": SOURCE_KIND_INDEX,
+        "camera_backend_choice": AUTO_BACKEND, "detection_notice": "",
+    }
+    for key, value in defaults.items():
+        st.session_state.setdefault(key, value)
+    # Streamlit deletes the state of widgets that are not rendered in a run. Re-saving these keys keeps the
+    # selected camera available on the other pages (for example Live Detection).
+    for key in PERSISTENT_KEYS:
+        if key in st.session_state:
+            st.session_state[key] = st.session_state[key]
+
+
+def decode_upload(uploaded) -> "np.ndarray | None":
+    data = np.frombuffer(uploaded.getvalue(), np.uint8)
+    return cv2.imdecode(data, cv2.IMREAD_COLOR)
+
+
+def need_game() -> bool:
+    if st.session_state.game is None:
+        st.warning("Please start a new game first (Start Game page).")
+        return False
+    return True
+
+
+def need_pipeline() -> bool:
+    if not need_game():
+        return False
+    if st.session_state.pipeline is None:
+        st.warning("Please calibrate the board first (Calibration page).")
+        return False
+    return True
+
+
+def stop_camera_activity() -> None:
+    """Clear the preview/live flags. The camera itself is released by the loops' finally blocks."""
+    st.session_state.preview_active = False
+    st.session_state.live_active = False
+
+
+# ------------------------------------------------------------------ selected camera
+def selected_source():
+    """The camera source chosen by the user (index or URL). Never assumes index 0."""
+    if st.session_state.camera_kind == SOURCE_KIND_URL:
+        url = st.session_state.camera_url.strip()
+        return url or None
+    scan = st.session_state.scan_results
+    if scan and "camera_select_index" in st.session_state:
+        return int(st.session_state.camera_select_index)
+    return int(st.session_state.camera_manual_index)
+
+
+def selected_backend(source):
+    """Backend chosen by the user, or the one that worked during the scan, or None (= try all)."""
+    choice = st.session_state.get("camera_backend_choice", AUTO_BACKEND)
+    options = {b.name: b for b in candidate_backends(source)}
+    if choice in options:
+        return options[choice]
+    scan = st.session_state.scan_results
+    if scan and isinstance(source, int):
+        entry = next((e for e in scan if e.index == source), None)
+        if entry is not None and entry.best_probe is not None:
+            return options.get(entry.best_probe.backend_name)
+    return None
+
+
+def build_manager() -> "CameraManager | None":
+    source = selected_source()
+    if source is None:
+        st.error("Please enter a camera URL first.")
+        return None
+    return CameraManager(source, backend=selected_backend(source))
+
+
+# ------------------------------------------------------------------ sidebar
+def render_sidebar() -> str:
+    st.sidebar.title("FairStrike")
+    page = st.sidebar.radio("Section", PAGES, key="page")
+    game = st.session_state.game
+    source = selected_source()
+    st.sidebar.markdown(f"**Game:** {game.game_id if game else 'No game started'}")
+    st.sidebar.markdown(f"**Camera:** {source if source is not None else 'not selected'} ({st.session_state.camera_status})")
+    st.sidebar.markdown(f"**Calibration:** {'done' if st.session_state.calibration else 'pending'}")
+    st.sidebar.markdown(f"**Firebase:** {st.session_state.firestore.status_label}")
+    st.sidebar.caption(HONESTY_NOTE)
+    return page
+
+
+# ------------------------------------------------------------------ pages
+def page_home() -> None:
+    st.title("FairStrike")
+    st.subheader("AI-Powered Real-Time Carrom Umpiring & Foul Detection System")
+    st.info(HONESTY_NOTE)
+    st.markdown(
+        "**Pipeline:** Camera \u2192 Frame capture \u2192 Board detection \u2192 Perspective calibration \u2192 "
+        "Striker and coin detection \u2192 Tracking \u2192 Shot detection \u2192 Rule check \u2192 VALID / FOUL \u2192 "
+        "Evidence \u2192 Game history \u2192 Firestore (optional)."
+    )
+    st.markdown(
+        "**How to use:** 1) Start Game  2) Camera/Board  3) Calibration  4) Live Detection  "
+        "5) Shot Result, Foul Result, Evidence and Game History."
+    )
+    st.caption("This is a prototype, not a production-grade umpiring system. Detection is not perfect.")
+
+
+def page_start_game() -> None:
+    st.header("Start Game")
+    if st.button("Start a new game"):
+        stop_camera_activity()
+        st.session_state.game = create_game()
+        st.session_state.pipeline = None
+        st.session_state.last_result = None
+        st.success(f"New game created: {st.session_state.game.game_id}")
+    game = st.session_state.game
+    if game:
+        st.write(f"Current game: **{game.game_id}** (status: {game.status})")
+        st.caption(f"Folder: {config.get_game_dir(game.game_id)}")
+    st.caption("Every game gets a unique ID (game_001, game_002, ...). Previous data is never overwritten.")
+
+
+def _scan_table(entries) -> list:
+    rows = []
+    for entry in entries:
+        best = entry.best_probe
+        rows.append({
+            "Camera index": entry.index,
+            "Device opened": "Yes" if entry.opened else "No",
+            "Frame received": "Yes" if entry.frame_ok else "No",
+            "Working backend": best.backend_name if best else "-",
+            "Resolution": f"{best.width}x{best.height}" if best else "-",
+            "Status": entry.status,
+        })
+    return rows
+
+
+def _select_index_camera() -> None:
+    if st.button("Detect Cameras"):
+        stop_camera_activity()
+        with st.spinner("Testing camera indices 0-4 (each camera is released again immediately)..."):
+            entries = st.session_state.scan_results = scan_cameras()
+        working = [e.index for e in entries if e.frame_ok]
+        st.session_state.camera_select_index = working[0] if working else entries[0].index
+        st.session_state.camera_status = "Not tested"
+    scan = st.session_state.scan_results
+    if scan is None:
+        st.caption("Press 'Detect Cameras' to test which camera indices really deliver frames, "
+                   "or enter an index manually.")
+        st.number_input("Camera index (manual)", min_value=0, max_value=10, key="camera_manual_index")
+        return
+    st.dataframe(_scan_table(scan), use_container_width=True)
+    st.caption("A device is only listed as 'Frame received' if a real frame was captured. "
+               "OpenCV does not report reliable device names, so no names are shown.")
+    st.selectbox(
+        "Select Camera", [e.index for e in scan], key="camera_select_index",
+        format_func=lambda i: f"Camera {i} \u2014 {next(e.status for e in scan if e.index == i)}",
+    )
+
+
+def _select_url_camera() -> None:
+    st.text_input("Camera URL", key="camera_url",
+                  placeholder="http://<address>:<port>/video",
+                  help="Works only if your phone camera app provides a network (MJPEG/RTSP) stream. "
+                       "It is treated as working only after a real frame has been received.")
+
+
+def _camera_selection_panel() -> None:
+    st.subheader("Camera Source")
+    st.info(PHONE_NOTE)
+    st.radio("Camera source type", [SOURCE_KIND_INDEX, SOURCE_KIND_URL], key="camera_kind", horizontal=True)
+    if st.session_state.camera_kind == SOURCE_KIND_URL:
+        _select_url_camera()
+    else:
+        _select_index_camera()
+    source = selected_source()
+    if source is not None:
+        names = [AUTO_BACKEND] + [b.name for b in candidate_backends(source)]
+        st.selectbox("Backend (advanced)", names, key="camera_backend_choice")
+        st.markdown(f"**Selected camera:** {source} \u00a0|\u00a0 **Source type:** {source_kind(source)} "
+                    f"\u00a0|\u00a0 **Status:** {st.session_state.camera_status}")
+
+
+def _camera_buttons() -> None:
+    test_col, start_col, stop_col, capture_col = st.columns(4)
+    if test_col.button("Test Selected Camera", on_click=stop_camera_activity):
+        _test_selected_camera()
+    start_col.button("Start Preview", on_click=lambda: st.session_state.update(preview_active=True, live_active=False))
+    stop_col.button("Stop Camera", on_click=stop_camera_activity)
+    capture_col.button("Capture Board Frame",
+                       on_click=lambda: st.session_state.update(preview_active=False, live_active=False,
+                                                               capture_request=True))
+
+
+def _test_selected_camera() -> None:
+    manager = build_manager()
+    if manager is None:
+        return
+    with st.spinner("Waiting for a frame from the selected camera..."):
+        frame = manager.capture_once()
+    if frame is None:
+        st.session_state.camera_status = "No frame received"
+        st.error(manager.last_error)
+        return
+    st.session_state.camera_status = f"Connected ({manager.backend_name})"
+    st.success(f"A real frame was received ({frame.shape[1]}x{frame.shape[0]}, {manager.backend_name}).")
+    st.image(frame, channels="BGR", width=480, caption="Test frame (the camera has been released again)")
+
+
+def _handle_capture_request() -> None:
+    if not st.session_state.capture_request:
+        return
+    st.session_state.capture_request = False
+    manager = build_manager()
+    if manager is None:
+        return
+    frame = manager.capture_once()
+    if frame is None:
+        st.session_state.camera_status = "No frame received"
+        st.error(manager.last_error)
+        return
+    st.session_state.frame = frame
+    st.session_state.frame_source = f"camera {manager.source} ({manager.backend_name})"
+    st.session_state.camera_status = f"Connected ({manager.backend_name})"
+    st.session_state.calibration = None
+    st.session_state.pipeline = None
+    st.success("Board frame captured successfully.")
+
+
+def _run_preview() -> None:
+    """Live preview. The camera is ALWAYS released in the finally block."""
+    manager = build_manager()
+    if manager is None:
+        st.session_state.preview_active = False
+        return
+    status, holder = st.empty(), st.empty()
+    try:
+        status.info("Starting the camera...")
+        if not manager.start():
+            st.session_state.camera_status = "No frame received"
+            status.error(manager.last_error)
+            return
+        st.session_state.camera_status = f"Connected ({manager.backend_name})"
+        status.success(f"Preview running on camera {manager.source} ({manager.backend_name}). "
+                       "Press 'Stop Camera' to end it.")
+        for _ in range(PREVIEW_MAX_FRAMES):
+            frame = manager.read_frame()
+            if frame is None:
+                status.error(manager.last_error)
+                break
+            holder.image(frame, channels="BGR", width=640)
+            time.sleep(0.03)
+        else:
+            status.info("Preview time limit reached. Press 'Start Preview' to continue.")
+    finally:
+        manager.release()
+        try:
+            st.session_state.preview_active = False
+        except Exception:
+            pass
+
+
+def _upload_controls() -> None:
+    st.subheader("Upload Frame / Image")
+    uploaded = st.file_uploader("Upload a screenshot or photo of the digital board (JPG/PNG)",
+                                type=["jpg", "jpeg", "png"])
+    if uploaded is not None and st.button("Use uploaded image"):
+        image = decode_upload(uploaded)
+        if image is None:
+            st.error("The image could not be read.")
+        else:
+            st.session_state.frame = image
+            st.session_state.frame_source = f"uploaded file ({uploaded.name})"
+            st.session_state.calibration = None
+            st.session_state.pipeline = None
+            st.success("Image loaded.")
+
+
+def _captured_frame_panel() -> None:
+    frame = st.session_state.frame
+    if frame is None:
+        st.info("No board frame yet. Capture one from the camera or upload an image.")
+        return
+    st.subheader("Current Board Frame")
+    st.image(frame, channels="BGR", width=640,
+             caption=f"Source: {st.session_state.frame_source} ({frame.shape[1]}x{frame.shape[0]})")
+    save_col, next_col = st.columns(2)
+    if save_col.button("Save Board Frame"):
+        if need_game():
+            path = save_board_frame(frame, st.session_state.game.game_id)
+            st.success(f"Saved: {path}")
+    next_col.button("Continue to Calibration", on_click=lambda: st.session_state.update(page="Calibration"))
+
+
+def page_camera_board() -> None:
+    st.header("Camera / Board")
+    _camera_selection_panel()
+    _camera_buttons()
+    _handle_capture_request()
+    _upload_controls()
+    _captured_frame_panel()
+    if st.session_state.preview_active:  # last on purpose: this loop runs until stopped
+        _run_preview()
+
+
+def _default_corners(frame: np.ndarray) -> list:
+    saved = st.session_state.corner_defaults
+    if saved:
+        return saved
+    h, w = frame.shape[:2]
+    return [[w * 0.15, h * 0.15], [w * 0.85, h * 0.15], [w * 0.85, h * 0.85], [w * 0.15, h * 0.85]]
+
+
+def _corner_inputs(frame: np.ndarray) -> list:
+    defaults = _default_corners(frame)
+    version = st.session_state.corner_version
+    names = ["Top-Left", "Top-Right", "Bottom-Right", "Bottom-Left"]
+    corners = []
+    for i, name in enumerate(names):
+        c1, c2 = st.columns(2)
+        x = c1.number_input(f"{name} x", value=float(defaults[i][0]), key=f"c{version}_{i}_x")
+        y = c2.number_input(f"{name} y", value=float(defaults[i][1]), key=f"c{version}_{i}_y")
+        corners.append([x, y])
+    return corners
+
+
+def _auto_detect_button(frame: np.ndarray) -> None:
+    if st.button("Auto-detect board corners"):
+        result = st.session_state.detection = detect_board(frame)
+        st.session_state.detection_notice = f"{result.message} (method: {result.method}, score: {result.confidence})"
+        if result.found:
+            st.session_state.corner_defaults = result.corners.tolist()
+            st.session_state.corner_version += 1
+            st.rerun()
+    detection = st.session_state.detection
+    if detection is not None and st.session_state.detection_notice:
+        (st.success if detection.found else st.warning)(st.session_state.detection_notice)
+
+
+def _apply_calibration(frame: np.ndarray, corners: list) -> None:
+    game = st.session_state.game
+    try:
+        ordered = validate_corners(corners, frame.shape)
+        calibration = compute_calibration(ordered, BOARD_VIEW_SIZE)
+    except ValueError as error:
+        st.error(f"Calibration failed: {error}")
+        return
+    save_board_frame(frame, game.game_id)
+    save_corners(game.game_id, ordered)
+    save_image(calibration.warp(frame), board_calibrated_path(game.game_id))
+    st.session_state.calibration = calibration
+    st.session_state.pipeline = FairStrikePipeline(calibration, game, firestore=st.session_state.firestore)
+    st.success("Calibration completed and saved.")
+
+
+def page_calibration() -> None:
+    st.header("Calibration")
+    if not need_game():
+        return
+    frame = st.session_state.frame
+    if frame is None:
+        st.warning("Please capture or upload a board frame first (Camera/Board page).")
+        return
+    st.caption("Check the 4 board corners (pixel coordinates). If automatic detection fails, enter them manually.")
+    _auto_detect_button(frame)
+    corners = _corner_inputs(frame)
+    left, right = st.columns(2)
+    try:
+        left.image(draw_corners_preview(frame, corners), channels="BGR", caption="Original frame with selected corners")
+    except Exception:
+        left.error("The preview could not be drawn. Please check the corners.")
+    if st.button("Apply calibration"):
+        _apply_calibration(frame, corners)
+    calibration = st.session_state.calibration
+    if calibration is not None:
+        right.image(calibration.warp(frame), channels="BGR", caption="Calibrated (top-down) board view")
+
+
+def _manual_striker_inputs() -> "Detection | None":
+    if not st.checkbox("Manual striker fallback (used only when automatic detection fails)"):
+        return None
+    c1, c2, c3 = st.columns(3)
+    x = c1.number_input("Striker x", value=300.0)
+    y = c2.number_input("Striker y", value=520.0)
+    r = c3.number_input("Striker radius", value=20.0, min_value=5.0)
+    return Detection("striker", (x, y), r, 1.0)
+
+
+def _show_status(result) -> str:
+    counts = {}
+    for coin in result.coins:
+        counts[coin.kind] = counts.get(coin.kind, 0) + 1
+    striker_text = f"found (confidence {result.striker.confidence})" if result.striker else "not found"
+    return f"**Striker:** {striker_text}  |  **Coins:** {counts or 'none'}  |  **Shot state:** {result.state}"
+
+
+def _run_live(pipeline: FairStrikePipeline, max_frames: int) -> None:
+    """Live detection on the real camera. The camera is ALWAYS released in the finally block."""
+    manager = build_manager()
+    if manager is None:
+        st.session_state.live_active = False
+        return
+    status, image_holder, info_holder = st.empty(), st.empty(), st.empty()
+    try:
+        if not manager.start():
+            status.error(manager.last_error)
+            return
+        status.success(f"Live detection running on camera {manager.source} ({manager.backend_name}). "
+                       "Press 'Stop Camera' to end it.")
+        for _ in range(max_frames):
+            frame = manager.read_frame()
+            if frame is None:
+                status.error(manager.last_error)
+                break
+            result = pipeline.process_frame(frame)
+            image_holder.image(result.annotated, channels="BGR", width=600)
+            info_holder.markdown(_show_status(result))
+            if result.shot is not None:
+                st.session_state.last_result = result
+                st.toast(f"Shot {result.shot.shot_number}: {result.verdict.result if result.verdict else '-'}")
+        else:
+            status.info("Frame limit reached.")
+    finally:
+        manager.release()
+        try:
+            st.session_state.live_active = False
+        except Exception:
+            pass
+
+
+def page_live_detection() -> None:
+    st.header("Live Detection")
+    if not need_pipeline():
+        return
+    pipeline = st.session_state.pipeline
+    pipeline.manual_striker = _manual_striker_inputs()
+    max_frames = st.slider("Number of frames to process", 10, 600, 150)
+    reset_col, start_col, stop_col, frame_col = st.columns(4)
+    if reset_col.button("Reset tracker and shot detector"):
+        pipeline.tracker.reset()
+        pipeline.shot_detector.reset()
+        st.info("Tracker and shot detector were reset.")
+    start_col.button("Start Live Detection",
+                     on_click=lambda: st.session_state.update(live_active=True, preview_active=False))
+    stop_col.button("Stop Camera", on_click=stop_camera_activity, key="live_stop")
+    if frame_col.button("Analyze current frame only") and st.session_state.frame is not None:
+        result = pipeline.process_frame(st.session_state.frame)
+        st.image(result.annotated, channels="BGR", width=600)
+        st.markdown(_show_status(result))
+    st.caption("Live detection uses the selected camera and the saved calibration. On a slow laptop use fewer frames. "
+               "Detection is a prototype and not perfect.")
+    if st.session_state.live_active:  # last on purpose: runs until stopped
+        _run_live(pipeline, max_frames)
+
+
+def page_shot_result() -> None:
+    st.header("Shot Result")
+    result = st.session_state.last_result
+    if result is None or result.shot is None:
+        st.info("No shot has been completed yet.")
+    else:
+        st.write(f"**Shot {result.shot.shot_number}** \u2013 status: {result.shot.status}")
+        st.json(result.shot.to_dict())
+    game = st.session_state.game
+    if game and game.shots:
+        st.subheader("All shots of this game")
+        st.dataframe(game.shots)
+
+
+def page_foul_result() -> None:
+    st.header("Foul Result")
+    result = st.session_state.last_result
+    if result is None or result.verdict is None:
+        st.info("No result yet.")
+    else:
+        verdict = result.verdict
+        (st.error if verdict.is_foul else st.success)(f"Shot {result.shot.shot_number}: {verdict.result}")
+        st.dataframe([{"Rule": o.rule_id, "Name": o.name, "Status": o.status, "Reason": o.message,
+                       "Evidence": str(o.evidence)} for o in verdict.outcomes])
+        with st.expander("Rule limitations (how reliable is each rule?)"):
+            for o in verdict.outcomes:
+                st.markdown(f"**{o.rule_id} {o.name}:** {o.limitation}")
+    with st.expander("Implemented prototype rules"):
+        for rule in RuleEngine().rules:
+            st.markdown(f"**{rule.rule_id} \u2013 {rule.name}**: {rule.description}  \n_Limitation:_ {rule.limitation}")
+        st.caption("These are prototype rules, not a claim of covering the official carrom rules.")
+
+
+def page_evidence() -> None:
+    st.header("Evidence")
+    game = st.session_state.game
+    if game is None:
+        st.info("No game has been started.")
+        return
+    files = list_evidence(game.game_id)
+    if not files:
+        st.info("This game has no evidence images yet (they are saved when a foul is detected).")
+    for path in files:
+        st.image(str(path), caption=path.name)
+
+
+def _history_tables(record) -> None:
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Shots", len(record.shots))
+    c2.metric("Fouls", len(record.fouls))
+    c3.metric("Status", record.status)
+    if record.shots:
+        st.subheader("Shots")
+        st.dataframe(record.shots)
+    if record.fouls:
+        st.subheader("Fouls")
+        st.dataframe(record.fouls)
+
+
+def _firebase_controls(record) -> None:
+    firestore = st.session_state.firestore
+    st.subheader("Firebase / Firestore (optional)")
+    st.write(f"Firebase: {firestore.status_label}")
+    st.caption(firestore.status_message)
+    if st.button("Connect to Firebase"):
+        firestore.connect()
+        st.info(firestore.status_message)
+    if st.button("Upload this game to Firestore"):
+        ok, message = firestore.upload_game(record)
+        (st.success if ok else st.warning)(message)
+
+
+def page_game_history() -> None:
+    st.header("Game History")
+    game_ids = list_game_ids()
+    if not game_ids:
+        st.info("There are no saved games yet.")
+        return
+    selected = st.selectbox("Select a game", list(reversed(game_ids)))
+    record = load_game(selected)
+    if record is None:
+        st.error("The game file could not be read.")
+        return
+    _history_tables(record)
+    _firebase_controls(record)
+
+
+def page_settings_about() -> None:
+    st.header("Settings / About")
+    st.subheader("Current configuration")
+    st.write({
+        "Default camera index (from .env, a default only)": config.CAMERA_INDEX,
+        "Firebase": st.session_state.firestore.status_label,
+        "Firestore collection": config.FIRESTORE_COLLECTION,
+        "Games folder": str(config.GAMES_DIR),
+    })
+    st.subheader("About")
+    st.markdown(
+        "FairStrike is a final-year B.Tech CSE prototype that uses classical computer vision (OpenCV) to "
+        "detect the board, striker and coins, track them, detect shots and apply a small set of prototype rules."
+    )
+    st.info(HONESTY_NOTE)
+    st.subheader("Limitations")
+    st.markdown(
+        "- Real-world accuracy is not guaranteed and has not been measured.\n"
+        "- Phone camera testing depends on Windows/DroidCam compatibility with OpenCV.\n"
+        "- Lighting, camera angle, glare and occlusion can affect detection.\n"
+        "- Only a few prototype foul rules are implemented."
+    )
+
+
+PAGE_FUNCTIONS = {
+    "Home": page_home, "Start Game": page_start_game, "Camera/Board": page_camera_board,
+    "Calibration": page_calibration, "Live Detection": page_live_detection,
+    "Shot Result": page_shot_result, "Foul Result": page_foul_result,
+    "Evidence": page_evidence, "Game History": page_game_history, "Settings/About": page_settings_about,
+}
+
+
+def main() -> None:
+    st.set_page_config(page_title="FairStrike", layout="wide")
+    init_state()
+    page = render_sidebar()
+    if page not in ("Camera/Board", "Live Detection"):
+        stop_camera_activity()  # leaving the camera pages stops any preview or live run
+    PAGE_FUNCTIONS[page]()
+
+
+if __name__ == "__main__":
+    main()

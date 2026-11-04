@@ -1,0 +1,191 @@
+"""
+FairStrike - shot_detector.py
+Shot state machine (simple and explainable):
+
+READY -> STRIKER_MOVING -> OBJECTS_MOVING -> (objects stop) -> SHOT COMPLETE -> READY
+
+Input: tracks from the tracker. Works with frame-to-frame speed thresholds.
+LIMITATIONS (honest):
+- This is not a physics simulation, only motion thresholds.
+- Speed is in pixels/frame: thresholds may need tuning if the frame rate changes.
+- If the striker is only moved by hand (placement adjustment), it is cancelled as "not a shot".
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from enum import Enum
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from src.objects.detection_common import Point
+from src.tracking.object_tracker import Track
+
+
+class ShotState(str, Enum):
+    READY = "READY"
+    STRIKER_MOVING = "STRIKER_MOVING"
+    OBJECTS_MOVING = "OBJECTS_MOVING"
+
+
+@dataclass(frozen=True)
+class ShotParams:
+    move_threshold: float = 3.0   # px/frame: above this = "moving"
+    stop_threshold: float = 1.0   # px/frame: below this = "stopped"
+    stop_frames: int = 6          # itne frames lagataar ruka = shot complete
+    max_shot_frames: int = 300    # isse lamba shot = timeout
+
+
+@dataclass
+class ShotInfo:
+    """Structured information about one completed shot."""
+
+    shot_number: int
+    status: str  # "complete" or "timeout"
+    start_frame: int
+    end_frame: int
+    striker_start: Optional[Point]
+    striker_end: Optional[Point]
+    striker_visible_at_end: bool
+    max_striker_speed: float
+    moved_coin_ids: List[int] = field(default_factory=list)
+    lost_coin_ids: List[int] = field(default_factory=list)
+    coins_before: int = 0
+    coins_after: int = 0
+    anomalies: List[str] = field(default_factory=list)
+
+    @property
+    def duration_frames(self) -> int:
+        return self.end_frame - self.start_frame
+
+    def to_dict(self) -> Dict:
+        data = asdict(self)
+        data["duration_frames"] = self.duration_frames
+        return data
+
+
+class ShotDetector:
+    """Detects shots from tracks."""
+
+    def __init__(self, params: ShotParams = ShotParams()) -> None:
+        self.params = params
+        self.state = ShotState.READY
+        self.shot_count = 0
+        self._reset_cycle()
+        self._ready_striker_pos: Optional[Point] = None
+        self._ready_coin_ids: List[int] = []
+
+    def _reset_cycle(self) -> None:
+        self._start_frame = 0
+        self._still_frames = 0
+        self._moved_coins: set = set()
+        self._max_striker_speed = 0.0
+        self._striker_id: Optional[int] = None
+        self._last_striker_pos: Optional[Point] = None
+        self._start_striker_pos: Optional[Point] = None
+        self._coin_ids_before: List[int] = []
+
+    def reset(self) -> None:
+        self.state = ShotState.READY
+        self.shot_count = 0
+        self._reset_cycle()
+        self._ready_striker_pos = None
+        self._ready_coin_ids = []
+
+    @staticmethod
+    def _pick_striker(tracks: Sequence[Track]) -> Optional[Track]:
+        strikers = [t for t in tracks if t.group == "striker"]
+        return max(strikers, key=lambda t: t.hits) if strikers else None
+
+    def update(self, tracks: Sequence[Track], frame_index: int) -> Optional[ShotInfo]:
+        """Call once per frame. Returns ShotInfo when a shot ends, otherwise None."""
+        striker = self._pick_striker(tracks)
+        coins = [t for t in tracks if t.group == "coin"]
+        visible_coins = [c for c in coins if c.visible]
+
+        if self.state == ShotState.READY:
+            return self._update_ready(striker, visible_coins, frame_index)
+
+        if striker is not None and striker.track_id == self._striker_id:
+            if striker.visible:
+                self._last_striker_pos = striker.position
+                self._max_striker_speed = max(self._max_striker_speed, striker.speed)
+        for coin in visible_coins:
+            if coin.speed > self.params.move_threshold:
+                self._moved_coins.add(coin.track_id)
+
+        if self.state == ShotState.STRIKER_MOVING:
+            return self._update_striker_moving(striker, visible_coins, frame_index)
+        return self._update_objects_moving(striker, visible_coins, frame_index)
+
+    def _update_ready(self, striker: Optional[Track], coins: List[Track], frame_index: int) -> None:
+        if striker is None or not striker.visible:
+            return None
+        if striker.speed <= self.params.move_threshold:
+            self._ready_striker_pos = striker.position
+            self._ready_coin_ids = [c.track_id for c in coins]
+            return None
+        self._reset_cycle()
+        self.state = ShotState.STRIKER_MOVING
+        self._start_frame = frame_index
+        self._striker_id = striker.track_id
+        self._last_striker_pos = striker.position
+        self._start_striker_pos = self._ready_striker_pos
+        self._coin_ids_before = list(self._ready_coin_ids) or [c.track_id for c in coins]
+        self._max_striker_speed = striker.speed
+        return None
+
+    def _update_striker_moving(self, striker: Optional[Track], coins: List[Track], frame_index: int) -> Optional[ShotInfo]:
+        striker_gone = striker is None or striker.track_id != self._striker_id or not striker.visible
+        if self._moved_coins or striker_gone:
+            self.state = ShotState.OBJECTS_MOVING
+            self._still_frames = 0
+            return self._update_objects_moving(striker, coins, frame_index)
+        if striker.speed < self.params.stop_threshold:
+            self._still_frames += 1
+        else:
+            self._still_frames = 0
+        if self._still_frames >= self.params.stop_frames:  # not a shot, the striker was only moved
+            self.state = ShotState.READY
+            self._reset_cycle()
+        return None
+
+    def _update_objects_moving(self, striker: Optional[Track], coins: List[Track], frame_index: int) -> Optional[ShotInfo]:
+        moving = any(c.speed > self.params.stop_threshold for c in coins)
+        if striker is not None and striker.track_id == self._striker_id and striker.visible:
+            moving = moving or striker.speed > self.params.stop_threshold
+        self._still_frames = 0 if moving else self._still_frames + 1
+
+        timed_out = frame_index - self._start_frame > self.params.max_shot_frames
+        if self._still_frames >= self.params.stop_frames or timed_out:
+            return self._finish(striker, coins, frame_index, "timeout" if timed_out else "complete")
+        return None
+
+    def _finish(self, striker: Optional[Track], coins: List[Track], frame_index: int, status: str) -> ShotInfo:
+        visible_ids = {c.track_id for c in coins}
+        striker_visible = bool(
+            striker is not None and striker.track_id == self._striker_id and striker.visible
+        )
+        anomalies = ["timeout"] if status == "timeout" else []
+        if self._start_striker_pos is None:
+            anomalies.append("striker_start_unknown")
+        self.shot_count += 1
+        info = ShotInfo(
+            shot_number=self.shot_count,
+            status=status,
+            start_frame=self._start_frame,
+            end_frame=frame_index,
+            striker_start=self._start_striker_pos,
+            striker_end=self._last_striker_pos,
+            striker_visible_at_end=striker_visible,
+            max_striker_speed=round(self._max_striker_speed, 2),
+            moved_coin_ids=sorted(self._moved_coins),
+            lost_coin_ids=sorted(set(self._coin_ids_before) - visible_ids),
+            coins_before=len(self._coin_ids_before),
+            coins_after=len(coins),
+            anomalies=anomalies,
+        )
+        self.state = ShotState.READY
+        self._reset_cycle()
+        self._ready_striker_pos = None
+        self._ready_coin_ids = []
+        return info
