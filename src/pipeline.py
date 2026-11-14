@@ -45,12 +45,20 @@ class FairStrikePipeline:
         games_dir: Optional[Path] = None,
         firestore: Optional[FirestoreManager] = None,
         manual_striker: Optional[Detection] = None,
+        queen_color_reference: Optional[tuple] = None,
+        striker_color_reference: Optional[tuple] = None,
+        black_color_reference: Optional[tuple] = None,
+        white_color_reference: Optional[tuple] = None,
     ) -> None:
         self.calibration = calibration
         self.game = game
         self.games_dir = games_dir or config.GAMES_DIR
         self.firestore = firestore
         self.manual_striker = manual_striker  # fallback only: used when automatic detection fails
+        self.queen_color_reference = queen_color_reference
+        self.striker_color_reference = striker_color_reference
+        self.black_color_reference = black_color_reference
+        self.white_color_reference = white_color_reference
         self.tracker = ObjectTracker()
         self.shot_detector = ShotDetector()
         self.rule_engine = RuleEngine()
@@ -66,13 +74,18 @@ class FairStrikePipeline:
         self.frame_index += 1
         index = self.frame_index
 
-        striker_result = detect_striker(board, previous_center=self._last_striker_center)
+        striker_result = detect_striker(
+            board, previous_center=self._last_striker_center, color_reference=self.striker_color_reference
+        )
         striker = striker_result.best
         if striker is None and self.manual_striker is not None:
             striker = striker_from_manual(self.manual_striker.center, self.manual_striker.radius)
         self._last_striker_center = striker.center if striker else None
 
-        coins = detect_coins(board, exclude=[striker] if striker else []).coins
+        coins = detect_coins(
+            board, exclude=[striker] if striker else [], queen_color_reference=self.queen_color_reference,
+            black_color_reference=self.black_color_reference, white_color_reference=self.white_color_reference,
+        ).coins
         detections = ([striker] if striker else []) + coins
 
         tracks = self.tracker.update(detections, index)

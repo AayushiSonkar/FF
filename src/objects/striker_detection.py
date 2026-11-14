@@ -15,6 +15,7 @@ from src.objects.detection_common import (
     is_inside_board,
     is_near_any,
     circle_color_stats,
+    matches_color_reference,
     radius_score,
 )
 
@@ -51,6 +52,7 @@ def detect_striker(
     board_bgr: np.ndarray,
     params: StrikerParams = StrikerParams(),
     previous_center: Optional[Point] = None,
+    color_reference: Optional[tuple] = None,
 ) -> StrikerResult:
     """Find the striker in the board view."""
     size = board_bgr.shape[1]
@@ -65,8 +67,12 @@ def detect_striker(
             continue
         if is_near_any(cand.center, pockets, pocket_limit):
             continue
-        if circle_color_stats(board_bgr, cand.center, cand.radius).red_fraction >= 0.5:
-            continue  # a red disc is the queen, never the striker
+        color_stats = circle_color_stats(board_bgr, cand.center, cand.radius)
+        if color_reference is not None:
+            if not matches_color_reference(color_stats, color_reference):
+                continue
+        elif color_stats.red_fraction >= 0.5:
+            continue  # legacy fallback when no striker colour was sampled
         confidence = 0.6 * cand.edge_support + 0.4 * radius_score(cand.radius, params.expected_radius)
         if previous_center is not None and distance(cand.center, previous_center) <= params.temporal_distance:
             confidence += params.temporal_bonus

@@ -224,7 +224,8 @@ class DetectionCheck:
     warnings: List[str] = field(default_factory=list)
 
 
-def detect_on_calibrated_board(board: np.ndarray) -> DetectionCheck:
+def detect_on_calibrated_board(board: np.ndarray, queen_color_reference=None, striker_color_reference=None,
+                               black_color_reference=None, white_color_reference=None) -> DetectionCheck:
     """
     Read-only check: run the striker and coin detectors on the CALIBRATED BOARD IMAGE ONLY.
     No thresholds are changed and nothing is saved.
@@ -232,8 +233,11 @@ def detect_on_calibrated_board(board: np.ndarray) -> DetectionCheck:
     from src.evidence.evidence_manager import draw_detections
     from src.objects import coin_detection, striker_detection
 
-    striker = striker_detection.detect_striker(board).best
-    coins = coin_detection.detect_coins(board, exclude=[striker] if striker else []).coins
+    striker = striker_detection.detect_striker(board, color_reference=striker_color_reference).best
+    coins = coin_detection.detect_coins(
+        board, exclude=[striker] if striker else [], queen_color_reference=queen_color_reference,
+        black_color_reference=black_color_reference, white_color_reference=white_color_reference,
+    ).coins
     counts: Dict[str, int] = {}
     for coin in coins:
         counts[coin.kind] = counts.get(coin.kind, 0) + 1

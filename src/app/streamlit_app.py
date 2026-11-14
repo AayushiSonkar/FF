@@ -35,7 +35,7 @@ from src.camera.worker_camera import WorkerCamera, default_worker_backend, use_w
 from src.evidence.evidence_manager import list_evidence  # noqa: E402
 from src.firebase.firestore_manager import FirestoreManager  # noqa: E402
 from src.game_manager import create_game, list_game_ids, load_game  # noqa: E402
-from src.objects.detection_common import Detection  # noqa: E402
+from src.objects.detection_common import Detection, sample_color_reference  # noqa: E402
 from src.pipeline import FairStrikePipeline  # noqa: E402
 from src.rules.rule_engine import RuleEngine  # noqa: E402
 
@@ -67,6 +67,9 @@ def init_state() -> None:
         "live_active": False, "capture_request": False, "camera_manual_index": config.CAMERA_INDEX,
         "camera_url": "", "page": PAGES[0], "camera_kind": SOURCE_KIND_INDEX,
         "camera_backend_choice": AUTO_BACKEND, "detection_notice": "",
+        "queen_color_reference": None, "striker_color_reference": None,
+        "black_color_reference": None, "white_color_reference": None,
+        "color_sample_target": None, "color_sample_version": 0, "color_sample_signature": None,
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
@@ -285,6 +288,11 @@ def page_start_game() -> None:
         st.session_state.game = create_game()
         st.session_state.pipeline = None
         st.session_state.last_result = None
+        st.session_state.queen_color_reference = None
+        st.session_state.striker_color_reference = None
+        st.session_state.black_color_reference = None
+        st.session_state.white_color_reference = None
+        st.session_state.color_sample_target = None
         st.success(f"New game created: {st.session_state.game.game_id}")
     game = st.session_state.game
     if game:
@@ -496,7 +504,13 @@ def _apply_calibration(frame: np.ndarray, corners: list) -> None:
     save_corners(game.game_id, ordered)
     save_image(calibration.warp(frame), board_calibrated_path(game.game_id))
     st.session_state.calibration = calibration
-    st.session_state.pipeline = FairStrikePipeline(calibration, game, firestore=st.session_state.firestore)
+    st.session_state.pipeline = FairStrikePipeline(
+        calibration, game, firestore=st.session_state.firestore,
+        queen_color_reference=st.session_state.queen_color_reference,
+        striker_color_reference=st.session_state.striker_color_reference,
+        black_color_reference=st.session_state.black_color_reference,
+        white_color_reference=st.session_state.white_color_reference,
+    )
     st.success("Calibration completed and saved.")
 
 
@@ -544,7 +558,10 @@ def _show_detection_check(board: np.ndarray, title: str) -> None:
     """Run the detectors on the CALIBRATED BOARD ONLY (read-only, nothing is saved, no thresholds change)."""
     from src.board.click_calibration import detect_on_calibrated_board
 
-    check = detect_on_calibrated_board(board)
+    check = detect_on_calibrated_board(
+        board, st.session_state.queen_color_reference, st.session_state.striker_color_reference,
+        st.session_state.black_color_reference, st.session_state.white_color_reference,
+    )
     st.image(check.annotated, channels="BGR", caption=f"Detection on the calibrated board ({title}, {board.shape[1]} x {board.shape[0]})")
     names = {"coin_black": "black coins", "coin_white": "white coins", "queen": "queens"}
     found = ", ".join(f"{check.counts.get(k, 0)} {label}" for k, label in names.items())
@@ -552,6 +569,67 @@ def _show_detection_check(board: np.ndarray, title: str) -> None:
     for message in check.warnings:
         st.warning(message)
     st.caption("This check only shows what the detectors see on the calibrated board. It does not change any setting.")
+
+
+def _arm_color_sample(target: str) -> None:
+    """Button callback: arm the image click for one object type."""
+    st.session_state.color_sample_target = target
+    st.session_state.color_sample_signature = None
+    st.session_state.color_sample_version += 1
+
+
+def _color_sampling_controls(board: np.ndarray) -> None:
+    """Let the user sample all three coin colors and the striker from the calibrated image."""
+    from PIL import Image
+    from streamlit_image_coordinates import streamlit_image_coordinates
+    from src.board.click_calibration import click_signature, click_to_frame_point
+
+    st.subheader("Adapt object colors for this board")
+    st.caption("Select one sample of each object. Click the CENTER of the actual coin, away from its outline.")
+    labels = (("queen", "Queen"), ("black", "Black coin"),
+              ("white", "White coin"), ("striker", "Striker"))
+    columns = st.columns(4)
+    for column, (target_name, label) in zip(columns, labels):
+        column.button(
+            f"Choose {label} color", key=f"choose_{target_name}_sample",
+            on_click=_arm_color_sample, args=(target_name,),
+        )
+
+    target = st.session_state.color_sample_target
+    if target:
+        st.info(f"Ab calibrated board image mein {target} ke beech par click karo.")
+        rgb = cv2.cvtColor(board, cv2.COLOR_BGR2RGB)
+        click = streamlit_image_coordinates(
+            Image.fromarray(rgb), width=500,
+            key=f"object_color_{target}_{st.session_state.color_sample_version}",
+        )
+        signature = click_signature(click)
+        if signature is not None and signature != st.session_state.color_sample_signature:
+            point = click_to_frame_point(click, board.shape)
+            if point is not None:
+                reference = sample_color_reference(board, point)
+                state_key = f"{target}_color_reference"
+                setattr(st.session_state, state_key, reference)
+                st.session_state.color_sample_signature = signature
+                st.session_state.color_sample_target = None
+                if st.session_state.pipeline is not None:
+                    setattr(st.session_state.pipeline, state_key, reference)
+                st.session_state.color_sample_version += 1
+                st.rerun()
+
+    sample_cols = st.columns(4)
+    for column, (target_name, label) in zip(sample_cols, labels):
+        reference = getattr(st.session_state, f"{target_name}_color_reference")
+        if reference:
+            hsv_pixel = np.uint8([[[round(reference[0]), round(reference[1]), round(reference[2])]]])
+            rgb = cv2.cvtColor(hsv_pixel, cv2.COLOR_HSV2RGB)[0, 0]
+            swatch = f"rgb({int(rgb[0])},{int(rgb[1])},{int(rgb[2])})"
+            column.markdown(
+                f"<div style='width:20px;height:14px;background:{swatch};border:1px solid white'></div>"
+                f"{label}: ready", unsafe_allow_html=True,
+            )
+        else:
+            column.caption(f"{label}: not set")
 
 
 def _fresh_frame_check(calibration) -> None:
@@ -593,6 +671,7 @@ def _calibration_diagnostics(frame: np.ndarray, calibration) -> None:
     st.table([{"Corner": name, "x": round(x, 1), "y": round(y, 1)} for name, (x, y) in report.corners.items()])
     for message in report.warnings:
         st.warning(message)
+    _color_sampling_controls(board)
     if report.valid and not report.warnings:
         st.success("The calibrated image looks like the board only. You can test the detection on it below.")
     test_col, fresh_col = st.columns(2)

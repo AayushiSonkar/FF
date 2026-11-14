@@ -112,6 +112,26 @@ def circle_color_stats(board_bgr: np.ndarray, center: Point, radius: float, shri
     return ColorStats(float(np.median(h)), float(s.mean()), float(v.mean()), float(red.mean()))
 
 
+def sample_color_reference(board_bgr: np.ndarray, center: Point, radius: int = 6) -> Tuple[float, float, float]:
+    """Read the median HSV colour around a user click on a coin/striker."""
+    hsv = cv2.cvtColor(board_bgr, cv2.COLOR_BGR2HSV)
+    x, y = int(round(center[0])), int(round(center[1]))
+    patch = hsv[max(0, y - radius):y + radius + 1, max(0, x - radius):x + radius + 1]
+    if patch.size == 0:
+        return 0.0, 0.0, 0.0
+    pixels = patch.reshape(-1, 3)
+    return tuple(float(value) for value in np.median(pixels, axis=0))
+
+
+def matches_color_reference(stats: ColorStats, reference: Tuple[float, float, float]) -> bool:
+    """Compare HSV with a user-sampled reference, allowing moderate lighting variation."""
+    hue, saturation, value = reference
+    hue_gap = abs(stats.hue - hue)
+    hue_gap = min(hue_gap, 180.0 - hue_gap)
+    hue_matches = max(stats.saturation, saturation) < 30.0 or hue_gap <= 8.0
+    return hue_matches and abs(stats.saturation - saturation) <= 50.0 and abs(stats.value - value) <= 85.0
+
+
 def ring_color_stats(board_bgr: np.ndarray, center: Point, radius: float,
                      inner: float = 1.4, outer: float = 1.9) -> ColorStats:
     """HSV median of the ring AROUND a circle (the local background, e.g. the wooden board)."""
