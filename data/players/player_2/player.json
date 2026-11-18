@@ -1,0 +1,22 @@
+{
+  "player_id": "player_2",
+  "name": "Player 2",
+  "created_at": "2026-11-16T06:47:40+00:00",
+  "password_hash": "e8fa823a76f3aaf7068fd2068ba81d1fcb3b680bd854276ddc42d6139754240b",
+  "username": "player_2",
+  "email": "player_2@fairstrike.local",
+  "avatar": "⚡",
+  "bio": "Speed striker",
+  "matches_played": 5,
+  "matches_won": 0,
+  "total_shots": 5,
+  "total_fouls": 3,
+  "total_points": 0,
+  "match_ids": [
+    "game_001",
+    "game_077",
+    "game_078",
+    "game_079",
+    "game_080"
+  ]
+}

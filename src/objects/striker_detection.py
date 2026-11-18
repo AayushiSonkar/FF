@@ -15,6 +15,7 @@ from src.objects.detection_common import (
     is_inside_board,
     is_near_any,
     circle_color_stats,
+    circle_contrast,
     matches_color_reference,
     radius_score,
 )
@@ -28,6 +29,7 @@ class StrikerParams:
     max_radius: int = 28
     expected_radius: float = 21.5   # measured on a real digital-board frame (600 x 600 board view)
     min_edge_support: float = 0.55
+    min_contrast: float = 16.0      # contrast against board surface (filters printed artwork)
     min_confidence: float = 0.45
     temporal_bonus: float = 0.10
     temporal_distance: float = 60.0
@@ -59,6 +61,17 @@ def detect_striker(
     pockets = pocket_centers(size)
     pocket_limit = pocket_radius(size) * 1.5
 
+    # Printed circular turn arrows on the 4 diagonal axes of the board.
+    # Exclude them so their circular black outlines are not mistaken for the striker.
+    arrow_markings = [
+        (size * 0.315, size * 0.348),
+        (size * 0.615, size * 0.347),
+        (size * 0.318, size * 0.648),
+        (size * 0.617, size * 0.647),
+    ]
+    arrow_limit = size * 0.055
+    board_center = (size * 0.5, size * 0.5)
+
     detections: List[Detection] = []
     for cand in find_circle_candidates(board_bgr, params.min_radius, params.max_radius):
         if cand.edge_support < params.min_edge_support:
@@ -66,6 +79,14 @@ def detect_striker(
         if not is_inside_board(cand.center, cand.radius, size):
             continue
         if is_near_any(cand.center, pockets, pocket_limit):
+            continue
+        if is_near_any(cand.center, arrow_markings, arrow_limit):
+            continue
+        contrast = circle_contrast(board_bgr, cand.center, cand.radius)
+        if contrast < params.min_contrast:
+            continue
+        # Printed center rosette inner circle has lower contrast than an actual striker piece
+        if distance(cand.center, board_center) <= size * 0.05 and contrast < 22.0:
             continue
         color_stats = circle_color_stats(board_bgr, cand.center, cand.radius)
         if color_reference is not None:

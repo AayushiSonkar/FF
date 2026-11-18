@@ -19,6 +19,7 @@ import os
 
 # Same OpenCV option FairStrike uses elsewhere. It must be set BEFORE OpenCV is imported (also in the child process).
 os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
+os.environ.setdefault("OPENCV_VIDEOIO_PRIORITY_OBSENSOR", "0")
 
 import argparse  # noqa: E402
 import shutil  # noqa: E402
@@ -31,6 +32,12 @@ from typing import Callable, Dict, Optional, Union  # noqa: E402
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.camera.camera_manager import FrameStatus
 
 Source = Union[int, str]
 WORKER_SCRIPT = Path(__file__).resolve()
@@ -91,6 +98,9 @@ class WorkerCamera:
         self.first_frame: Optional[np.ndarray] = None
         self.last_error = ""
         self.frames_read = 0
+        self.last_frame_status: FrameStatus = FrameStatus.CAMERA_FAULT
+        self.last_frame_id: int = 0
+        self.last_capture_timestamp: float = 0.0
         self._proc: Optional[subprocess.Popen] = None
         self._dir: Optional[Path] = None
         self._log = None
@@ -185,6 +195,7 @@ class WorkerCamera:
         """The newest frame that is newer than the previous one, or None (with last_error set)."""
         if self._proc is None or self._dir is None:
             self.last_error = "The camera is not running."
+            self.last_frame_status = FrameStatus.CAMERA_FAULT
             return None
         deadline = self._clock() + 1.0
         while True:
@@ -196,13 +207,27 @@ class WorkerCamera:
             if changed:
                 frame = self._load_latest()
                 if frame is not None:
+                    if frame.size == 0:
+                        self.last_error = "Empty frame received from camera worker."
+                        self.last_frame_status = FrameStatus.EMPTY
+                        return None
+                    h, w = frame.shape[:2]
+                    if h < 50 or w < 50:
+                        self.last_error = f"Invalid frame size from camera worker: {w}x{h}."
+                        self.last_frame_status = FrameStatus.WRONG_SIZE
+                        return None
                     self.frames_read += 1
+                    self.last_frame_id = self.frames_read
+                    self.last_capture_timestamp = time.time()
+                    self.last_frame_status = FrameStatus.OK
                     return frame
             if not self.is_running:
                 self.last_error = self._failure_message("The camera worker stopped")
+                self.last_frame_status = FrameStatus.CAMERA_FAULT
                 return None
             if self._clock() > deadline:
                 self.last_error = "No new frame received from the camera worker (the camera may be disconnected)."
+                self.last_frame_status = FrameStatus.STALE
                 return None
             self._sleep(0.01)
 

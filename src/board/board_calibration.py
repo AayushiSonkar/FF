@@ -88,6 +88,52 @@ def pocket_centers(size: int = BOARD_VIEW_SIZE) -> List[Point]:
     return [(inset, inset), (far, inset), (far, far), (inset, far)]
 
 
+def get_striker_baseline_side(point: Point, size: int = BOARD_VIEW_SIZE) -> str:
+    """
+    Return which player's baseline the striker is resting on.
+
+    In the calibrated board view (600×600, y=0 top, y=599 bottom):
+      - Player 1 baseline: bottom edge (y near *size*)
+      - Player 2 baseline: top edge    (y near 0)
+    Both must be within the lateral band [BASELINE_LATERAL_MIN, BASELINE_LATERAL_MAX] × size.
+
+    Returns 'player1', 'player2', or 'unknown'.
+    """
+    x, y = point
+    lat_min = size * BASELINE_LATERAL_MIN
+    lat_max = size * BASELINE_LATERAL_MAX
+    near_min = size * BASELINE_MIN_RATIO    # ~24 px from edge
+    near_max = size * BASELINE_MAX_RATIO    # ~96 px from edge
+
+    if lat_min <= x <= lat_max:
+        if near_min <= y <= near_max:
+            return "player2"                # top baseline
+        if (size - near_max) <= y <= (size - near_min):
+            return "player1"               # bottom baseline
+    return "unknown"
+
+
+def classify_baseline_side_stable(
+    positions: List[Point], size: int = BOARD_VIEW_SIZE, min_agreement: float = 0.6
+) -> str:
+    """
+    Given a list of recent striker positions (while READY), return the most
+    consistently detected baseline side.
+
+    Returns 'player1', 'player2', or 'unknown'.
+    """
+    if not positions:
+        return "unknown"
+    votes: dict = {"player1": 0, "player2": 0, "unknown": 0}
+    for pos in positions:
+        votes[get_striker_baseline_side(pos, size)] += 1
+    total = len(positions)
+    best = max(votes, key=lambda k: votes[k])
+    if votes[best] / total >= min_agreement and best != "unknown":
+        return best
+    return "unknown"
+
+
 def is_in_baseline_zone(point: Point, size: int = BOARD_VIEW_SIZE) -> bool:
     """Is the striker centre inside a baseline band? (prototype approximation)"""
     x, y = point

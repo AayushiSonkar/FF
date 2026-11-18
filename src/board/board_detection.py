@@ -222,7 +222,7 @@ def detect_board(frame: np.ndarray) -> BoardDetection:
     if best_quad is None or best_score < MIN_ACCEPT_SCORE:
         return BoardDetection(
             False, None, best_score, best_method,
-            "The board could not be detected reliably. Please enter the corners manually.",
+            "Carrom board not detected. Please adjust the camera or upload a valid board image.",
         )
 
     corners = order_corners(best_quad / scale)

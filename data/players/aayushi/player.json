@@ -1,0 +1,19 @@
+{
+  "player_id": "aayushi",
+  "name": "Aayushi",
+  "created_at": "2026-11-16T08:20:18+00:00",
+  "password_hash": "0b15b38805a4f3b2bbd84ae83932deb905234b8f5dc5bafe63637a3b15f419a4",
+  "username": "aayushi",
+  "email": "aayushi@fairstrike.local",
+  "avatar": "🎯",
+  "bio": "",
+  "matches_played": 2,
+  "matches_won": 0,
+  "total_shots": 0,
+  "total_fouls": 0,
+  "total_points": 0,
+  "match_ids": [
+    "game_085",
+    "game_087"
+  ]
+}

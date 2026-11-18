@@ -14,10 +14,17 @@ LIMITATIONS (honest):
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from src.objects.detection_common import Point
+from src.board.board_calibration import (
+    BOARD_VIEW_SIZE,
+    get_striker_baseline_side,
+    pocket_centers,
+    pocket_radius,
+)
+from src.objects.detection_common import Point, distance
 from src.tracking.object_tracker import Track
 
 
@@ -49,9 +56,14 @@ class ShotInfo:
     max_striker_speed: float
     moved_coin_ids: List[int] = field(default_factory=list)
     lost_coin_ids: List[int] = field(default_factory=list)
+    pocketed_coins: List[str] = field(default_factory=list)
+    pocketed_coin_details: List[Dict] = field(default_factory=list)
     coins_before: int = 0
     coins_after: int = 0
     anomalies: List[str] = field(default_factory=list)
+    baseline_side: str = "unknown"   # "player1", "player2", or "unknown" (from pre-shot striker position)
+    start_timestamp: str = ""
+    completion_timestamp: str = ""
 
     @property
     def duration_frames(self) -> int:
@@ -73,6 +85,10 @@ class ShotDetector:
         self._reset_cycle()
         self._ready_striker_pos: Optional[Point] = None
         self._ready_coin_ids: List[int] = []
+        self._ready_baseline_side: str = "unknown"
+        self._ready_positions_history: List[Point] = []  # for stable classification
+        self._ready_still_frames: int = 0
+        self._start_timestamp: str = ""
 
     def _reset_cycle(self) -> None:
         self._start_frame = 0
@@ -83,6 +99,9 @@ class ShotDetector:
         self._last_striker_pos: Optional[Point] = None
         self._start_striker_pos: Optional[Point] = None
         self._coin_ids_before: List[int] = []
+        self._coin_kinds: Dict[int, str] = {}
+        self._last_coin_positions: Dict[int, Point] = {}
+        self._shot_baseline_side: str = "unknown"   # locked when shot starts
 
     def reset(self) -> None:
         self.state = ShotState.READY
@@ -90,11 +109,21 @@ class ShotDetector:
         self._reset_cycle()
         self._ready_striker_pos = None
         self._ready_coin_ids = []
+        self._ready_baseline_side = "unknown"
+        self._ready_positions_history = []
+        self._ready_still_frames = 0
+        self._start_timestamp = ""
 
     @staticmethod
     def _pick_striker(tracks: Sequence[Track]) -> Optional[Track]:
         strikers = [t for t in tracks if t.group == "striker"]
-        return max(strikers, key=lambda t: t.hits) if strikers else None
+        if not strikers:
+            return None
+        # Prefer currently visible striker tracks; fall back to most-hits only if none visible
+        visible_strikers = [t for t in strikers if t.visible]
+        if visible_strikers:
+            return max(visible_strikers, key=lambda t: t.hits)
+        return max(strikers, key=lambda t: t.hits)
 
     def update(self, tracks: Sequence[Track], frame_index: int) -> Optional[ShotInfo]:
         """Call once per frame. Returns ShotInfo when a shot ends, otherwise None."""
@@ -119,24 +148,64 @@ class ShotDetector:
 
     def _update_ready(self, striker: Optional[Track], coins: List[Track], frame_index: int) -> None:
         if striker is None or not striker.visible:
+            self._ready_still_frames = 0
+            self._ready_striker_pos = None
+            self._ready_baseline_side = "unknown"
             return None
         if striker.speed <= self.params.move_threshold:
+            self._ready_still_frames += 1
             self._ready_striker_pos = striker.position
             self._ready_coin_ids = [c.track_id for c in coins]
+            # Track position history for stable baseline classification
+            self._ready_positions_history.append(striker.position)
+            if len(self._ready_positions_history) > 15:
+                self._ready_positions_history = self._ready_positions_history[-15:]
+            # Update baseline side continuously while READY
+            self._ready_baseline_side = get_striker_baseline_side(striker.position)
+            for c in coins:
+                self._coin_kinds[c.track_id] = c.kind
+                self._last_coin_positions[c.track_id] = c.position
             return None
+
+        # Striker moved fast -> only start shot if striker was settled/still before
+        # If striker was never settled (e.g. hand carrying across board or fast jitter on appearance),
+        # ignore this motion and do NOT start a shot.
+        if self._ready_still_frames < 2 or self._ready_striker_pos is None:
+            return None
+
+        # Striker was settled and now moved fast → shot is starting; lock in baseline side from READY position
+        locked_side = self._ready_baseline_side  # save before reset clears it
+        locked_pos = self._ready_striker_pos
+        locked_history = list(self._ready_positions_history)
         self._reset_cycle()
         self.state = ShotState.STRIKER_MOVING
         self._start_frame = frame_index
+        self._start_timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self._striker_id = striker.track_id
         self._last_striker_pos = striker.position
-        self._start_striker_pos = self._ready_striker_pos
+        self._start_striker_pos = locked_pos
         self._coin_ids_before = list(self._ready_coin_ids) or [c.track_id for c in coins]
+        for c in coins:
+            self._coin_kinds[c.track_id] = c.kind
+            self._last_coin_positions[c.track_id] = c.position
         self._max_striker_speed = striker.speed
+        # Lock the baseline side for this shot (will not change mid-shot)
+        self._shot_baseline_side = locked_side
+        # Clear ready history for next shot
+        self._ready_positions_history = []
+        self._ready_baseline_side = "unknown"
+        self._ready_still_frames = 0
         return None
 
     def _update_striker_moving(self, striker: Optional[Track], coins: List[Track], frame_index: int) -> Optional[ShotInfo]:
         striker_gone = striker is None or striker.track_id != self._striker_id or not striker.visible
-        if self._moved_coins or striker_gone:
+        disp = 0.0
+        if self._start_striker_pos and striker and striker.visible:
+            disp = distance(self._start_striker_pos, striker.position)
+
+        # Transition to objects moving if coins moved, striker vanished, or striker was flicked from a valid baseline
+        is_baseline_shot = (self._shot_baseline_side in ("player1", "player2")) and (disp > 30.0 or self._max_striker_speed >= 7.0)
+        if self._moved_coins or striker_gone or is_baseline_shot:
             self.state = ShotState.OBJECTS_MOVING
             self._still_frames = 0
             return self._update_objects_moving(striker, coins, frame_index)
@@ -147,9 +216,16 @@ class ShotDetector:
         if self._still_frames >= self.params.stop_frames:  # not a shot, the striker was only moved
             self.state = ShotState.READY
             self._reset_cycle()
+            self._ready_striker_pos = None
+            self._ready_still_frames = 0
+            self._ready_baseline_side = "unknown"
         return None
 
     def _update_objects_moving(self, striker: Optional[Track], coins: List[Track], frame_index: int) -> Optional[ShotInfo]:
+        for c in coins:
+            if c.visible:
+                self._last_coin_positions[c.track_id] = c.position
+                self._coin_kinds[c.track_id] = c.kind
         moving = any(c.speed > self.params.stop_threshold for c in coins)
         if striker is not None and striker.track_id == self._striker_id and striker.visible:
             moving = moving or striker.speed > self.params.stop_threshold
@@ -168,7 +244,31 @@ class ShotDetector:
         anomalies = ["timeout"] if status == "timeout" else []
         if self._start_striker_pos is None:
             anomalies.append("striker_start_unknown")
+
+        lost_ids = sorted(set(self._coin_ids_before) - visible_ids)
+
+        # Detect pocketed coins based on last known position near any pocket
+        pockets = pocket_centers(BOARD_VIEW_SIZE)
+        reach = pocket_radius(BOARD_VIEW_SIZE) * 2.5
+        pocketed_coins: List[str] = []
+        pocketed_details: List[Dict] = []
+        for tid in lost_ids:
+            last_pos = self._last_coin_positions.get(tid)
+            if last_pos is not None:
+                min_dist = min(distance(last_pos, p) for p in pockets)
+                if min_dist <= reach:
+                    raw_kind = self._coin_kinds.get(tid, "coin")
+                    clean_kind = str(raw_kind).lower().replace("coin_", "")
+                    pocketed_coins.append(clean_kind)
+                    pocketed_details.append({
+                        "track_id": tid,
+                        "kind": clean_kind,
+                        "last_pos": last_pos,
+                        "pocket_distance": round(min_dist, 1),
+                    })
+
         self.shot_count += 1
+        completion_ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
         info = ShotInfo(
             shot_number=self.shot_count,
             status=status,
@@ -179,13 +279,20 @@ class ShotDetector:
             striker_visible_at_end=striker_visible,
             max_striker_speed=round(self._max_striker_speed, 2),
             moved_coin_ids=sorted(self._moved_coins),
-            lost_coin_ids=sorted(set(self._coin_ids_before) - visible_ids),
+            lost_coin_ids=lost_ids,
+            pocketed_coins=pocketed_coins,
+            pocketed_coin_details=pocketed_details,
             coins_before=len(self._coin_ids_before),
             coins_after=len(coins),
             anomalies=anomalies,
+            baseline_side=self._shot_baseline_side,
+            start_timestamp=self._start_timestamp or completion_ts,
+            completion_timestamp=completion_ts,
         )
         self.state = ShotState.READY
         self._reset_cycle()
         self._ready_striker_pos = None
         self._ready_coin_ids = []
+        self._ready_still_frames = 0
+        self._ready_baseline_side = "unknown"
         return info

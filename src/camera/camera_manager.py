@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import List, Optional, Sequence, Union, Callable
 
 import numpy as np
@@ -30,6 +31,15 @@ from src.camera.phone_camera import (
     candidate_backends,
     probe_source,
 )
+
+
+class FrameStatus(str, Enum):
+    OK = "OK"
+    READ_FAILED = "READ_FAILED"
+    EMPTY = "EMPTY"
+    WRONG_SIZE = "WRONG_SIZE"
+    STALE = "STALE"
+    CAMERA_FAULT = "CAMERA_FAULT"
 
 DEFAULT_SCAN_INDICES = (0, 1, 2, 3, 4)
 SOURCE_KIND_INDEX = "Windows camera (index)"
@@ -155,6 +165,9 @@ class CameraManager:
         self.first_frame: Optional[np.ndarray] = None
         self.last_error: str = ""
         self.frames_read: int = 0
+        self.last_frame_status: FrameStatus = FrameStatus.CAMERA_FAULT
+        self.last_frame_id: int = 0
+        self.last_capture_timestamp: float = 0.0
 
     @property
     def is_running(self) -> bool:
@@ -202,12 +215,26 @@ class CameraManager:
         """Return one BGR frame, or None (with last_error set)."""
         if self._camera is None:
             self.last_error = "The camera is not running."
+            self.last_frame_status = FrameStatus.CAMERA_FAULT
             return None
         ok, frame = self._camera.read()
-        if not ok:
+        if not ok or frame is None:
             self.last_error = "No frame received from the camera (it may have been disconnected)."
+            self.last_frame_status = FrameStatus.READ_FAILED
+            return None
+        if frame.size == 0:
+            self.last_error = "Empty frame received from camera."
+            self.last_frame_status = FrameStatus.EMPTY
+            return None
+        h, w = frame.shape[:2]
+        if h < 50 or w < 50:
+            self.last_error = f"Invalid frame size: {w}x{h}."
+            self.last_frame_status = FrameStatus.WRONG_SIZE
             return None
         self.frames_read += 1
+        self.last_frame_id = self.frames_read
+        self.last_capture_timestamp = time.time()
+        self.last_frame_status = FrameStatus.OK
         return frame
 
     def _latest_frame_after_settle(self) -> Optional[np.ndarray]:

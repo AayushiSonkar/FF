@@ -11,8 +11,23 @@ streamlit_testing = pytest.importorskip("streamlit.testing.v1")
 
 APP_PATH = str(Path(__file__).resolve().parents[1] / "src" / "app" / "streamlit_app.py")
 PAGES = [
-    "Home", "Start Game", "Camera/Board", "Calibration", "Live Detection",
-    "Shot Result", "Foul Result", "Evidence", "Game History", "Settings/About",
+    "Home",
+    "Login / Register",
+    "Player Profile",
+    "Player Management",
+    "Start Game",
+    "Camera/Board",
+    "Calibration",
+    "Live Detection",
+    "Scoreboard & Turn",
+    "Shot Result",
+    "Foul Result",
+    "Match Results",
+    "Evidence",
+    "Game History",
+    "Player Statistics",
+    "Firebase Status",
+    "Settings/About",
 ]
 
 

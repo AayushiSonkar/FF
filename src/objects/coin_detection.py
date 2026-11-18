@@ -18,7 +18,6 @@ from src.objects.detection_common import (
     find_circle_candidates,
     is_inside_board,
     is_near_any,
-    matches_color_reference,
     radius_score,
     ring_color_stats,
     suppress_duplicates,
@@ -31,18 +30,22 @@ class CoinParams:
 
     min_radius: int = 12
     max_radius: int = 20
-    expected_radius: float = 16.0   # measured on a real digital-board frame (600 x 600 board view)
+    expected_radius: float = 16.0    # measured on a real digital-board frame (600 x 600 board view)
     min_edge_support: float = 0.45
-    min_contrast: float = 9.0       # a coin without a clear outline is accepted if its colour differs from the board
+    min_contrast: float = 9.0        # a coin without a clear outline is accepted if its colour differs from the board
     min_confidence: float = 0.40
-    dark_drop: float = 25.0         # a dark coin is at least this much darker (V) than the board around it
+    dark_drop: float = 25.0          # a dark coin is at least this much darker (V) than the board around it
     white_saturation_drop: float = 6.0
     black_max_value: float = 80.0
     white_min_value: float = 160.0
-    white_max_saturation: float = 60.0
+    white_max_saturation: float = 45.0
     queen_min_red_fraction: float = 0.5
-    queen_hue_low_max: float = 5.0       # pure red on the 0..179 OpenCV hue scale
-    queen_hue_high_min: float = 155.0    # pink/magenta queen shades
+    queen_hue_low_max: float = 5.0        # pure red on the 0..179 OpenCV hue scale
+    queen_hue_high_min: float = 155.0     # pink/magenta queen shades
+    queen_min_confidence: float = 0.52    # queen needs stronger evidence than a plain coin
+    # Board geometry exclusion zones (as fractions of board_size)
+    center_exclusion_radius: float = 0.08  # ignore the printed centre rosette (radius < 8% → 48px on 600px board)
+    edge_exclusion_margin: float = 0.07    # ignore the outer decorative strip (7% = 42px each side)
 
 
 @dataclass
@@ -55,36 +58,31 @@ class CoinResult:
 
 
 def classify_coin(stats: ColorStats, params: CoinParams = CoinParams(),
-                  ring: Optional[ColorStats] = None,
-                  queen_color_reference: Optional[tuple] = None,
-                  black_color_reference: Optional[tuple] = None,
-                  white_color_reference: Optional[tuple] = None) -> Optional[tuple]:
+                  ring: Optional[ColorStats] = None) -> Optional[tuple]:
     """
     Return (kind, color_score), or None if the colour matches no coin type.
     With `ring` (the board colour around the coin) the decision is RELATIVE to the board, which is needed for
     real digital boards (their "black" coins are dark blue-grey, not black). Without it, absolute limits are used.
     """
-    references = (
-        (KIND_QUEEN, queen_color_reference),
-        (KIND_COIN_BLACK, black_color_reference),
-        (KIND_COIN_WHITE, white_color_reference),
-    )
-    for kind, reference in references:
-        if reference is not None and matches_color_reference(stats, reference):
-            return kind, 1.0
-    if queen_color_reference is None and stats.red_fraction >= params.queen_min_red_fraction:
+    if stats.red_fraction >= params.queen_min_red_fraction:
         # Red board markings can be circular too. Accept the queen's red/pink hue shades,
         # and reject other strong-red circles instead of misclassifying them as black coins.
         is_queen_hue = stats.hue <= params.queen_hue_low_max or stats.hue >= params.queen_hue_high_min
         if is_queen_hue:
             return KIND_QUEEN, min(1.0, stats.red_fraction)
         return None
-    if queen_color_reference is not None and stats.red_fraction >= params.queen_min_red_fraction:
-        return None
     if ring is not None:
         if stats.value <= ring.value - params.dark_drop:
-            return KIND_COIN_BLACK, max(0.0, min(1.0, (ring.value - stats.value) / 80.0))
-        if stats.saturation <= ring.saturation - params.white_saturation_drop and stats.value >= ring.value - 5:
+            # Wood board surface check: warm hue, high saturation, and light wood value is the board surface, not a black coin
+            if stats.value > 150.0 and stats.hue < 30.0 and stats.saturation > 45.0:
+                pass
+            else:
+                return KIND_COIN_BLACK, max(0.0, min(1.0, (ring.value - stats.value) / 80.0))
+        if (
+            stats.saturation <= ring.saturation - params.white_saturation_drop
+            and stats.value >= ring.value - 5
+            and stats.saturation <= params.white_max_saturation
+        ):
             return KIND_COIN_WHITE, max(0.0, min(1.0, (ring.saturation - stats.saturation) / 40.0 + 0.4))
         return None
     if stats.value <= params.black_max_value:
@@ -103,22 +101,21 @@ def detect_coins(
     queen_color_reference: Optional[tuple] = None,
     black_color_reference: Optional[tuple] = None,
     white_color_reference: Optional[tuple] = None,
+    **kwargs,
 ) -> CoinResult:
     """Find coins in the board view. Detections passed in `exclude` (e.g. the striker) are skipped."""
     size = board_bgr.shape[1]
     pockets = pocket_centers(size)
     pocket_limit = pocket_radius(size) * 1.2
-    # Printed red guide circles on the board sit near these eight normalized positions.
-    # Ignore them so their circular outlines are not mistaken for the queen.
-    guide_markers = [
-        (size * 0.24, size * 0.19), (size * 0.78, size * 0.18),
-        (size * 0.20, size * 0.23), (size * 0.82, size * 0.22),
-        (size * 0.20, size * 0.77), (size * 0.24, size * 0.81),
-        (size * 0.82, size * 0.77), (size * 0.78, size * 0.81),
-        # Lower guide circles visible in the calibration screenshot.
-        (size * 0.23, size * 0.75), (size * 0.80, size * 0.75),
-    ]
-    guide_marker_limit = size * 0.035
+
+    # Pre-compute exclusion thresholds.
+    # 1. Centre rosette: circular printed artwork that generates many false white detections.
+    board_centre = (size * 0.5, size * 0.5)
+    centre_limit = size * params.center_exclusion_radius   # default 48px on 600px board
+
+    # 2. Outer decorative strip: red/coloured circles printed near the board border that are
+    #    mis-classified as queens. Coins must be strictly inside this inner rectangle.
+    edge_margin = size * params.edge_exclusion_margin       # default 42px each side
 
     found: List[Detection] = []
     for cand in find_circle_candidates(board_bgr, params.min_radius, params.max_radius):
@@ -126,27 +123,60 @@ def detect_coins(
             continue
         if is_near_any(cand.center, pockets, pocket_limit):
             continue
-        if is_near_any(cand.center, guide_markers, guide_marker_limit):
-            continue
         if any(distance(cand.center, e.center) < e.radius for e in exclude):
             continue
+
         contrast = circle_contrast(board_bgr, cand.center, cand.radius)
-        if cand.edge_support < params.min_edge_support and contrast < params.min_contrast:
+        if contrast < params.min_contrast:
             continue  # neither a clear outline nor a clear colour difference: probably a board marking
+
         classified = classify_coin(circle_color_stats(board_bgr, cand.center, cand.radius), params,
-                                   ring_color_stats(board_bgr, cand.center, cand.radius), queen_color_reference,
-                                   black_color_reference, white_color_reference)
+                                   ring_color_stats(board_bgr, cand.center, cand.radius))
         if classified is None:
             continue
+
         kind, color_score = classified
+
+        cx, cy = cand.center
+
+        # --- Centre rosette filter ---
+        # The printed rosette (flower at the centre of the board) has many circular features.
+        # Coins cannot sit at the board centre unless one really is there; in that case it
+        # will have high edge_support. Reject low-confidence detections near the rosette.
+        if distance(cand.center, board_centre) < centre_limit:
+            if cand.edge_support < 0.60 or contrast < 18.0:
+                continue
+
+        # --- Outer decorative strip filter ---
+        # Reject anything whose centre falls in the outer margin band.
+        # This removes the red/pink printed circles that are mis-detected as the queen.
+        inside_x = edge_margin <= cx <= size - edge_margin
+        inside_y = edge_margin <= cy <= size - edge_margin
+        if not (inside_x and inside_y):
+            continue
+
+        # --- Queen-specific extra gate ---
+        # Queens near the board edge are almost certainly board artwork.
+        if kind == KIND_QUEEN:
+            queen_margin = size * 0.12          # queen must be in central 76% of board
+            if not (queen_margin <= cx <= size - queen_margin
+                    and queen_margin <= cy <= size - queen_margin):
+                continue
+
         confidence = (
             0.5 * cand.edge_support
             + 0.3 * color_score
             + 0.2 * radius_score(cand.radius, params.expected_radius)
         )
-        if confidence >= params.min_confidence:
+
+        # Queens need a higher minimum confidence to reduce false positives from board art.
+        min_conf = params.queen_min_confidence if kind == KIND_QUEEN else params.min_confidence
+        if confidence >= min_conf:
             found.append(Detection(kind, cand.center, cand.radius, round(confidence, 3)))
 
-    coins = suppress_duplicates(found, params.min_radius * 1.2)
+    # Use expected_radius × 1.6 so that two real coins that physically touch (~32px gap) are
+    # never merged, but Hough duplicates within the same actual coin ARE collapsed.
+    suppress_gap = params.expected_radius * 1.6
+    coins = suppress_duplicates(found, suppress_gap)
     counts = {k: sum(1 for c in coins if c.kind == k) for k in (KIND_COIN_BLACK, KIND_COIN_WHITE, KIND_QUEEN)}
     return CoinResult(coins, counts, f"{len(coins)} coin(s) found (heuristic, not perfect).")

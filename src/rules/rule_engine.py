@@ -14,10 +14,12 @@ from src.shot.shot_detector import ShotInfo
 
 STATUS_PASS = "PASS"
 STATUS_FOUL = "FOUL"
+STATUS_NEEDS_REVIEW = "NEEDS_REVIEW"
 STATUS_NOT_EVALUATED = "NOT_EVALUATED"
 
 RESULT_VALID = "VALID"
 RESULT_FOUL = "FOUL"
+RESULT_NEEDS_REVIEW = "NEEDS_REVIEW"
 
 EDGE_MARGIN_RATIO = 0.06  # "near the board edge" = within 6% of the board size
 # The detector stops seeing an object once it is inside 1.5 x pocket radius of a pocket, so the LAST position at which a
@@ -45,7 +47,7 @@ class RuleOutcome:
 
 @dataclass
 class Verdict:
-    """Final result: VALID or FOUL, plus all rule outcomes."""
+    """Final result: VALID, FOUL, or NEEDS_REVIEW, plus all rule outcomes."""
 
     result: str
     outcomes: List[RuleOutcome] = field(default_factory=list)
@@ -55,12 +57,24 @@ class Verdict:
         return [o for o in self.outcomes if o.status == STATUS_FOUL]
 
     @property
+    def needs_review_items(self) -> List[RuleOutcome]:
+        return [o for o in self.outcomes if o.status == STATUS_NEEDS_REVIEW]
+
+    @property
     def primary_rule_id(self) -> Optional[str]:
-        return self.violations[0].rule_id if self.violations else None
+        if self.violations:
+            return self.violations[0].rule_id
+        if self.needs_review_items:
+            return self.needs_review_items[0].rule_id
+        return None
 
     @property
     def is_foul(self) -> bool:
         return self.result == RESULT_FOUL
+
+    @property
+    def is_needs_review(self) -> bool:
+        return self.result == RESULT_NEEDS_REVIEW
 
 
 class Rule(Protocol):
@@ -130,8 +144,12 @@ class StrikerPlacementRule(_BaseRule):
     def check(self, context: RuleContext) -> RuleOutcome:
         start = context.shot.striker_start
         facts = {"striker_start": start}
-        if start is None:
-            return self._outcome(STATUS_FOUL, "No valid striker placement was detected before the shot.", facts)
+        if start is None or "striker_start_unknown" in context.shot.anomalies:
+            return self._outcome(
+                STATUS_NEEDS_REVIEW,
+                "Striker placement was not observed before the shot started (needs umpire review).",
+                facts,
+            )
         if is_in_baseline_zone(start, context.board_size):
             return self._outcome(STATUS_PASS, "The striker was inside the baseline zone.", facts)
         return self._outcome(STATUS_FOUL, "The striker was outside the baseline zone before the shot.", facts)
@@ -192,5 +210,8 @@ class RuleEngine:
 
     def evaluate(self, context: RuleContext) -> Verdict:
         outcomes = [rule.check(context) for rule in self.rules]
-        foul = any(o.status == STATUS_FOUL for o in outcomes)
-        return Verdict(RESULT_FOUL if foul else RESULT_VALID, outcomes)
+        if any(o.status == STATUS_FOUL for o in outcomes):
+            return Verdict(RESULT_FOUL, outcomes)
+        if any(o.status == STATUS_NEEDS_REVIEW for o in outcomes):
+            return Verdict(RESULT_NEEDS_REVIEW, outcomes)
+        return Verdict(RESULT_VALID, outcomes)

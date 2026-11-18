@@ -20,6 +20,7 @@ import os
 # fail to deliver frames while MSMF hardware transforms are enabled. This must be set BEFORE
 # OpenCV is imported, and an existing user value is never overridden.
 os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
+os.environ.setdefault("OPENCV_VIDEOIO_PRIORITY_OBSENSOR", "0")
 
 import time  # noqa: E402
 from dataclasses import dataclass  # noqa: E402

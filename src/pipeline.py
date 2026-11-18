@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from src import config
-from src.board.board_calibration import BoardCalibration
+from src.board.board_calibration import BoardCalibration, get_striker_baseline_side
+from src.board.board_validator import validate_board_view
 from src.evidence.evidence_manager import draw_detections, save_evidence
 from src.firebase.firestore_manager import FirestoreManager
 from src.game_manager import GameRecord, save_game, utc_now_iso
@@ -17,6 +19,18 @@ from src.objects.striker_detection import detect_striker, striker_from_manual
 from src.rules.rule_engine import RuleContext, RuleEngine, Verdict
 from src.shot.shot_detector import ShotDetector, ShotInfo, ShotState
 from src.tracking.object_tracker import ObjectTracker, Track
+from src.turn_manager import TurnManager
+
+
+class LiveUmpireState(str, Enum):
+    BOARD_NOT_DETECTED = "BOARD_NOT_DETECTED"
+    BOARD_NOT_CALIBRATED = "BOARD_NOT_CALIBRATED"
+    BASELINE_UNKNOWN = "BASELINE_UNKNOWN"
+    STRIKER_NOT_DETECTED = "STRIKER_NOT_DETECTED"
+    WAITING_FOR_SHOT = "WAITING_FOR_SHOT"
+    SHOT_IN_PROGRESS = "SHOT_IN_PROGRESS"
+    SHOT_COMPLETED = "SHOT_COMPLETED"
+    FOUL_CONFIRMED = "FOUL_CONFIRMED"
 
 
 @dataclass
@@ -33,6 +47,11 @@ class FrameResult:
     shot: Optional[ShotInfo] = None
     verdict: Optional[Verdict] = None
     evidence_path: Optional[Path] = None
+    striker_baseline_side: str = "unknown"   # live baseline side of the striker in the current frame
+    board_valid: bool = True
+    board_validation_message: str = ""
+    live_state: LiveUmpireState = LiveUmpireState.WAITING_FOR_SHOT
+    live_message: str = ""
 
 
 class FairStrikePipeline:
@@ -49,6 +68,7 @@ class FairStrikePipeline:
         striker_color_reference: Optional[tuple] = None,
         black_color_reference: Optional[tuple] = None,
         white_color_reference: Optional[tuple] = None,
+        turn_manager: Optional[TurnManager] = None,
     ) -> None:
         self.calibration = calibration
         self.game = game
@@ -64,15 +84,82 @@ class FairStrikePipeline:
         self.rule_engine = RuleEngine()
         self.frame_index = 0
         self._last_striker_center: Optional[Point] = None
+        self.event_log: List[Dict[str, Any]] = []
+
+        if turn_manager is not None:
+            self.turn_manager = turn_manager
+        else:
+            self.turn_manager = TurnManager(
+                player1_id=getattr(game, "player1_id", "PL-001"),
+                player1_name=getattr(game, "player1_name", "Player 1"),
+                player2_id=getattr(game, "player2_id", "PL-002"),
+                player2_name=getattr(game, "player2_name", "Player 2"),
+                starting_player=getattr(game, "current_turn", "player1"),
+                player1_color=getattr(game, "player1_color", "black"),
+                player2_color=getattr(game, "player2_color", "white"),
+            )
+
+    def log_event(self, event_type: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
+        self.event_log.append({
+            "timestamp": utc_now_iso(),
+            "frame_index": self.frame_index,
+            "event_type": event_type,
+            "message": message,
+            "details": details or {},
+        })
 
     def process_frame(self, frame: np.ndarray) -> FrameResult:
         """Process a camera frame."""
+        if frame is None or frame.size == 0:
+            self.frame_index += 1
+            dummy = np.zeros((600, 600, 3), dtype=np.uint8)
+            return FrameResult(
+                self.frame_index, dummy, dummy, None, [], [],
+                self.shot_detector.state.value, None, None, None,
+                striker_baseline_side="unknown",
+                board_valid=False,
+                board_validation_message="Empty camera frame.",
+                live_state=LiveUmpireState.BOARD_NOT_DETECTED,
+                live_message="Board not detected – waiting for board.",
+            )
+        if self.calibration is None:
+            self.frame_index += 1
+            dummy = np.zeros((600, 600, 3), dtype=np.uint8)
+            return FrameResult(
+                self.frame_index, dummy, dummy, None, [], [],
+                self.shot_detector.state.value, None, None, None,
+                striker_baseline_side="unknown",
+                board_valid=False,
+                board_validation_message="Calibration missing.",
+                live_state=LiveUmpireState.BOARD_NOT_CALIBRATED,
+                live_message="Baseline unavailable – calibration required.",
+            )
         return self.process_board_view(self.calibration.warp(frame))
 
     def process_board_view(self, board: np.ndarray) -> FrameResult:
         """Process an already top-down board view."""
         self.frame_index += 1
         index = self.frame_index
+
+        # --- Continuous Board Validation Gate ---
+        val = validate_board_view(board)
+        if not val.valid:
+            self._last_striker_center = None
+            annotated = board.copy() if board is not None and board.size > 0 else np.zeros((600, 600, 3), dtype=np.uint8)
+            import cv2
+            cv2.putText(annotated, "INVALID BOARD VIEW", (15, 35),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+            cv2.putText(annotated, val.message[:60], (15, 65),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 255), 1)
+            return FrameResult(
+                index, board, annotated, None, [], [],
+                self.shot_detector.state.value, None, None, None,
+                striker_baseline_side="unknown",
+                board_valid=False,
+                board_validation_message=val.message,
+                live_state=LiveUmpireState.BOARD_NOT_DETECTED,
+                live_message=f"Board not detected – waiting for board ({val.message}).",
+            )
 
         striker_result = detect_striker(
             board, previous_center=self._last_striker_center, color_reference=self.striker_color_reference
@@ -95,42 +182,236 @@ class FairStrikePipeline:
         verdict, evidence_path = None, None
         if shot is not None:
             verdict = self.rule_engine.evaluate(RuleContext(shot, board.shape[1]))
-            evidence_path = self._record_shot(board, detections, shot, verdict)
+            verdict, evidence_path = self._record_shot(board, detections, shot, verdict)
 
-        return FrameResult(index, board, annotated, striker, coins, tracks,
-                           self.shot_detector.state.value, shot, verdict, evidence_path)
+        # Live baseline side: use shot's locked side if shot just finished, else detect from current striker
+        if shot is not None and shot.baseline_side != "unknown":
+            live_side = shot.baseline_side
+        elif striker is not None and self.shot_detector.state.value == "READY":
+            live_side = get_striker_baseline_side(striker.center, board.shape[1])
+        else:
+            live_side = getattr(self.shot_detector, "_ready_baseline_side", "unknown")
 
-    def _record_shot(self, board, detections, shot: ShotInfo, verdict: Verdict) -> Optional[Path]:
+        # Determine 8-state live umpire state & message
+        if shot is not None and verdict is not None:
+            if verdict.is_foul:
+                live_state = LiveUmpireState.FOUL_CONFIRMED
+                foul_msg = verdict.violations[0].message if verdict.violations else "Rule violation"
+                live_message = f"Foul Confirmed ({verdict.primary_rule_id or 'Foul'}): {foul_msg}"
+            else:
+                live_state = LiveUmpireState.SHOT_COMPLETED
+                if verdict.is_needs_review:
+                    review_msg = verdict.needs_review_items[0].message if verdict.needs_review_items else "Review required"
+                    live_message = f"Shot Completed (Needs Review): {review_msg}"
+                else:
+                    live_message = f"Shot Completed: Valid shot by {self.turn_manager.current_player_name}."
+        elif self.shot_detector.state in (ShotState.STRIKER_MOVING, ShotState.OBJECTS_MOVING):
+            live_state = LiveUmpireState.SHOT_IN_PROGRESS
+            live_message = "Shot in progress – tracking pieces in motion."
+        elif striker is None:
+            live_state = LiveUmpireState.STRIKER_NOT_DETECTED
+            live_message = "Striker not detected on board."
+        elif live_side == "unknown":
+            live_state = LiveUmpireState.BASELINE_UNKNOWN
+            live_message = "Striker detected outside valid baselines – baseline unknown."
+        else:
+            live_state = LiveUmpireState.WAITING_FOR_SHOT
+            live_message = f"Striker ready on {live_side} baseline – waiting for shot."
+
+        return FrameResult(
+            index, board, annotated, striker, coins, tracks,
+            self.shot_detector.state.value, shot, verdict, evidence_path,
+            striker_baseline_side=live_side,
+            board_valid=True,
+            board_validation_message="Board valid.",
+            live_state=live_state,
+            live_message=live_message,
+        )
+
+    def _record_shot(self, board, detections, shot: ShotInfo, verdict: Verdict) -> Tuple[Verdict, Optional[Path]]:
         evidence_path = None
-        shot_entry = {
-            **shot.to_dict(),
-            "result": verdict.result,
-            "rule_id": verdict.primary_rule_id,
-            "timestamp": utc_now_iso(),
-        }
-        self.game.add_shot(shot_entry)
 
-        if verdict.is_foul:
+        # --- CRITICAL: Never declare a foul when striker was not detected at shot start or baseline unknown ---
+        if verdict.is_foul and (shot.striker_start is None or shot.baseline_side == "unknown"):
+            from src.rules.rule_engine import RuleOutcome, STATUS_NEEDS_REVIEW, RESULT_NEEDS_REVIEW
+            unverified_outcome = RuleOutcome(
+                rule_id=verdict.primary_rule_id or "R_UNVERIFIED",
+                name="Unverified Striker",
+                status=STATUS_NEEDS_REVIEW,
+                message="Striker baseline could not be verified at shot start. Umpire review required.",
+                limitation="Striker position or baseline was not clearly observed at shot start.",
+                evidence={"baseline_side": shot.baseline_side, "striker_start": shot.striker_start},
+            )
+            verdict = Verdict(RESULT_NEEDS_REVIEW, [unverified_outcome] + [o for o in verdict.outcomes if o.status != "FOUL"])
+
+        # --- STRIKER SIDE & TURN INTEGRITY ---
+        # If striker was placed on an opposing baseline that does not match the active turn,
+        # flag as Turn Mismatch (Needs Review) instead of silently overwriting turn or awarding score.
+        if shot.baseline_side in ("player1", "player2") and shot.baseline_side != self.turn_manager.current_turn:
+            mismatch_reason = (
+                f"Turn Mismatch: Striker played from {shot.baseline_side} baseline, "
+                f"but active turn is {self.turn_manager.current_turn} "
+                f"({self.turn_manager.current_player_name}). Needs umpire review."
+            )
+            from src.rules.rule_engine import RuleOutcome, STATUS_NEEDS_REVIEW, RESULT_NEEDS_REVIEW
+            mismatch_outcome = RuleOutcome(
+                rule_id="R_TURN",
+                name="Turn Mismatch",
+                status=STATUS_NEEDS_REVIEW,
+                message=mismatch_reason,
+                limitation="Shot played from wrong baseline relative to active player turn.",
+                evidence={"baseline_side": shot.baseline_side, "expected_turn": self.turn_manager.current_turn},
+            )
+            verdict = Verdict(RESULT_NEEDS_REVIEW, [mismatch_outcome] + [o for o in verdict.outcomes if o.status != "FOUL"])
+
+        prev_turn = self.turn_manager.current_turn
+        prev_player_name = self.turn_manager.current_player_name
+        prev_player_id = self.turn_manager.current_player_id
+
+        # Determine reason message
+        reason_msg = ""
+        if verdict.violations:
+            reason_msg = verdict.violations[0].message
+        elif verdict.needs_review_items:
+            reason_msg = verdict.needs_review_items[0].message
+
+        # Record outcome in TurnManager
+        turn_rec = self.turn_manager.record_shot_outcome(
+            shot_number=shot.shot_number,
+            is_foul=verdict.is_foul,
+            foul_reason=reason_msg,
+            pocketed_coins=shot.pocketed_coins,
+            is_needs_review=verdict.is_needs_review,
+        )
+
+        new_turn = self.turn_manager.current_turn
+        new_player_name = self.turn_manager.current_player_name
+
+        # Synchronize GameRecord state
+        self.game.score_player1 = self.turn_manager.score_player1
+        self.game.score_player2 = self.turn_manager.score_player2
+        self.game.current_turn = self.turn_manager.current_turn
+        self.game.turn_history = [t.to_dict() for t in self.turn_manager.turn_history]
+
+        if verdict.is_foul or verdict.is_needs_review:
             evidence_path = save_evidence(board, detections, verdict, self.game.game_id,
                                           shot.shot_number, self.games_dir)
+            if verdict.is_foul:
+                for outcome in verdict.violations:
+                    self.game.add_foul({
+                        "game_id": self.game.game_id,
+                        "shot_id": f"shot_{shot.shot_number:03d}",
+                        "shot_number": shot.shot_number,
+                        "result": verdict.result,
+                        "rule_evidence": outcome.evidence,
+                        "rule_id": outcome.rule_id,
+                        "rule_name": outcome.name,
+                        "message": outcome.message,
+                        "limitation": outcome.limitation,
+                        "evidence_path": self._relative(evidence_path),
+                        "timestamp": utc_now_iso(),
+                        "player": prev_turn,           # "player1" or "player2"
+                        "player_id": prev_player_id,
+                        "player_name": prev_player_name,
+                        "turn": prev_turn,
+                    })
+
+        shot_id = f"shot_{shot.shot_number:03d}"
+        foul_info = []
+        if verdict.is_foul:
             for outcome in verdict.violations:
-                self.game.add_foul({
-                    "game_id": self.game.game_id,
-                    "shot_id": f"shot_{shot.shot_number:03d}",
-                    "shot_number": shot.shot_number,
-                    "result": verdict.result,
-                    "rule_evidence": outcome.evidence,
+                foul_info.append({
                     "rule_id": outcome.rule_id,
                     "rule_name": outcome.name,
                     "message": outcome.message,
-                    "limitation": outcome.limitation,
-                    "evidence_path": self._relative(evidence_path),
-                    "timestamp": shot_entry["timestamp"],
+                    "evidence": outcome.evidence,
                 })
+        elif verdict.is_needs_review:
+            for outcome in verdict.needs_review_items:
+                foul_info.append({
+                    "rule_id": outcome.rule_id,
+                    "rule_name": outcome.name,
+                    "message": outcome.message,
+                    "evidence": outcome.evidence,
+                })
+
+        shot_entry = {
+            **shot.to_dict(),
+            "shot_id": shot_id,
+            "match_id": self.game.game_id,
+            "game_id": self.game.game_id,
+            "player_id": prev_player_id,
+            "player_name": prev_player_name,
+            "shot_number": shot.shot_number,
+            "start_timestamp": shot.start_timestamp or utc_now_iso(),
+            "completion_timestamp": shot.completion_timestamp or utc_now_iso(),
+            "result": verdict.result,
+            "rule_id": verdict.primary_rule_id or "",
+            "foul_reason": reason_msg,
+            "foul_information": foul_info,
+            "timestamp": utc_now_iso(),
+            # Store BOTH the turn key ("player1"/"player2") AND the display name
+            # so that statistics lookups by either key work correctly.
+            "player": prev_turn,           # "player1" or "player2"
+            "turn": prev_turn,
+            "pocketed_coins": shot.pocketed_coins,
+            "score_delta": turn_rec.score_delta,
+            "retained_turn": turn_rec.retained_turn,
+            "score_player1": self.game.score_player1,
+            "score_player2": self.game.score_player2,
+            "baseline_side": shot.baseline_side,
+            "evidence_reference": self._relative(evidence_path) if evidence_path else "",
+            "evidence_path": self._relative(evidence_path) if evidence_path else "",
+        }
+        self.game.add_shot(shot_entry)
+
+        # Clean up striker tracks from tracker so next player's placement is cleanly detected
+        self.tracker._tracks = {tid: t for tid, t in self.tracker._tracks.items() if t.group != "striker"}
+        self._last_striker_center = None
+
+        # Event logging
+        self.log_event(
+            event_type="SHOT_DETECTED",
+            message=f"Shot #{shot.shot_number} completed by {prev_player_name} ({prev_turn}). Result: {verdict.result}.",
+            details={
+                "shot_number": shot.shot_number,
+                "player": prev_turn,
+                "player_name": prev_player_name,
+                "baseline_side": shot.baseline_side,
+                "duration_frames": shot.duration_frames,
+                "result": verdict.result,
+                "pocketed_coins": shot.pocketed_coins,
+            }
+        )
+        if verdict.is_foul:
+            self.log_event(
+                event_type="FOUL_DECLARED",
+                message=f"Foul declared on {prev_player_name}: {reason_msg}",
+                details={
+                    "shot_number": shot.shot_number,
+                    "player": prev_turn,
+                    "rule_id": verdict.primary_rule_id,
+                    "reason": reason_msg,
+                    "evidence_path": self._relative(evidence_path) if evidence_path else "",
+                }
+            )
+        if prev_turn != new_turn:
+            switch_reason = "foul penalty" if verdict.is_foul else ("no coin pocketed" if not shot.pocketed_coins else "turn expired")
+            self.log_event(
+                event_type="PLAYER_CHANGED",
+                message=f"Turn switched from {prev_player_name} to {new_player_name} ({switch_reason}).",
+                details={
+                    "previous_player": prev_turn,
+                    "new_player": new_turn,
+                    "reason": switch_reason,
+                    "shot_number": shot.shot_number,
+                }
+            )
+
         save_game(self.game, self.games_dir)
         if self.firestore is not None and self.firestore.is_connected:
             self.firestore.upload_game(self.game)
-        return evidence_path
+        return verdict, evidence_path
 
     def _relative(self, path: Path) -> str:
         """Evidence path relative to the games folder (only this reference goes to Firestore)."""

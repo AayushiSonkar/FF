@@ -55,13 +55,22 @@ def unique_path(path: Path) -> Path:
 
 
 def annotate_evidence(board_bgr: np.ndarray, detections: Sequence[Detection], verdict: Verdict, shot_number: int) -> np.ndarray:
-    """Detections + result + rule info wali evidence image banao."""
+    """Annotate the board view with detections, verdict, and rule information for the evidence record."""
     image = draw_detections(board_bgr, detections)
-    banner_height = 22 + 20 * max(1, len(verdict.violations))
+    items = verdict.violations if verdict.violations else (
+        verdict.needs_review_items if hasattr(verdict, "needs_review_items") and verdict.needs_review_items else []
+    )
+    banner_height = 22 + 20 * max(1, len(items))
     cv2.rectangle(image, (0, 0), (image.shape[1], banner_height), (0, 0, 0), -1)
+    if verdict.is_foul:
+        text_color = (0, 0, 255)       # Red
+    elif getattr(verdict, "is_needs_review", False):
+        text_color = (0, 165, 255)     # Amber / Orange
+    else:
+        text_color = (0, 255, 0)       # Green
     cv2.putText(image, f"Shot {shot_number}: {verdict.result}", (8, 18),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255) if verdict.is_foul else (0, 255, 0), 2)
-    for i, outcome in enumerate(verdict.violations):
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, text_color, 2)
+    for i, outcome in enumerate(items):
         cv2.putText(image, f"{outcome.rule_id} {outcome.name}", (8, 40 + 20 * i),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
     return image

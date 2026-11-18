@@ -96,3 +96,35 @@ def test_shot_info_to_dict_has_duration():
     data = shot.to_dict()
     assert data["duration_frames"] == shot.end_frame - shot.start_frame
     assert data["shot_number"] == 1
+
+
+def test_valid_shot_counted_even_without_pocketing_or_moving_coins():
+    detector = ShotDetector(PARAMS)
+    # Ready on baseline
+    run_still(detector, 3, 1, lambda: [striker_track((300, 520)), coin_track(2, (200, 200))])
+    # Striker fired with high speed and displacement across the board
+    detector.update([striker_track((300, 440), 9), coin_track(2, (200, 200))], 4)
+    detector.update([striker_track((300, 360), 8), coin_track(2, (200, 200))], 5)
+    # Striker comes to rest without hitting coin 2
+    shot = run_still(detector, 4, 6, lambda: [striker_track((300, 350), 0.5), coin_track(2, (200, 200))])
+    assert shot is not None
+    assert shot.shot_number == 1
+    assert shot.status == "complete"
+    assert shot.pocketed_coins == []
+    assert detector.state == ShotState.READY
+
+
+def test_coin_pocket_detection_near_pocket():
+    detector = ShotDetector(PARAMS)
+    # Board size is 600, corner pockets near (45, 45), (555, 45), (45, 555), (555, 555)
+    # Initial state: coin 2 (black) at (100, 500)
+    run_still(detector, 3, 1, lambda: [striker_track((300, 520)), coin_track(2, (100, 500))])
+    # Striker fired towards coin
+    detector.update([striker_track((250, 510), 8), coin_track(2, (80, 520), 8)], 4)
+    # Coin moves close to bottom-left pocket (45, 555)
+    detector.update([striker_track((220, 505), 5), coin_track(2, (50, 550), 7)], 5)
+    # Coin enters pocket and is lost/missed
+    shot = run_still(detector, 4, 6, lambda: [striker_track((200, 500), 0), coin_track(2, (50, 550), missed=1)])
+    assert shot is not None
+    assert shot.lost_coin_ids == [2]
+    assert "black" in shot.pocketed_coins

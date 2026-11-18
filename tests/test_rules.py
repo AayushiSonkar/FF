@@ -2,8 +2,10 @@
 
 from src.rules.rule_engine import (
     RESULT_FOUL,
+    RESULT_NEEDS_REVIEW,
     RESULT_VALID,
     STATUS_FOUL,
+    STATUS_NEEDS_REVIEW,
     STATUS_NOT_EVALUATED,
     STATUS_PASS,
     RuleContext,
@@ -54,9 +56,12 @@ def test_invalid_striker_placement_is_foul():
     assert verdict.primary_rule_id == "R002" and verdict.is_foul
 
 
-def test_unknown_striker_start_is_foul_for_placement():
+def test_unknown_striker_start_needs_review():
     verdict = evaluate(striker_start=None)
-    assert status_of(verdict, "R002") == STATUS_FOUL
+    assert status_of(verdict, "R002") == STATUS_NEEDS_REVIEW
+    assert verdict.result == RESULT_NEEDS_REVIEW
+    assert verdict.is_needs_review
+    assert not verdict.is_foul
 
 
 def test_timeout_is_illegal_shot_state():

@@ -1,0 +1,22 @@
+{
+  "player_id": "player_1",
+  "name": "Player 1",
+  "created_at": "2026-11-16T06:47:40+00:00",
+  "password_hash": "bd94dcda26fccb4e68d6a31f9b5aac0b571ae266d822620e901ef7ebe3a11d4f",
+  "username": "player_1",
+  "email": "player_1@fairstrike.local",
+  "avatar": "🎯",
+  "bio": "Carrom champion",
+  "matches_played": 5,
+  "matches_won": 1,
+  "total_shots": 7,
+  "total_fouls": 3,
+  "total_points": 0,
+  "match_ids": [
+    "game_001",
+    "game_077",
+    "game_078",
+    "game_079",
+    "game_080"
+  ]
+}

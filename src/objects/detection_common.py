@@ -79,11 +79,14 @@ def find_circle_candidates(
     edges = cv2.Canny(blurred, 50, 130)
     edges = cv2.dilate(edges, np.ones((3, 3), np.uint8))
 
+    # minDist: circles whose centres are closer than this are merged to one candidate.
+    # Using 1.5 × min_radius avoids the dense cluster of false positives that the board
+    # centre rosette produces when minDist equals min_radius.
     circles = cv2.HoughCircles(
         blurred,
         cv2.HOUGH_GRADIENT,
         dp=1.2,
-        minDist=max(4, min_radius),
+        minDist=max(8, int(min_radius * 1.5)),
         param1=100,
         param2=param2,
         minRadius=int(min_radius),
