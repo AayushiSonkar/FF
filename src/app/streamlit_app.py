@@ -1287,9 +1287,15 @@ def _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder,
     if game is None:
         return
     last_res = result or st.session_state.get("last_result")
-    live_side = getattr(last_res, "striker_baseline_side", "unknown") if last_res else "unknown"
-    if live_side == "unknown" and pipeline is not None:
-        live_side = getattr(pipeline.shot_detector, "_ready_baseline_side", "unknown")
+
+    # Priority: shot's locked baseline_side > current-frame striker detection > FSM internal state
+    # This prevents stale per-frame detections from overwriting the authoritative shot record.
+    if last_res and last_res.shot is not None and last_res.shot.baseline_side != "unknown":
+        live_side = last_res.shot.baseline_side          # authoritative: locked when shot started
+    else:
+        live_side = getattr(last_res, "striker_baseline_side", "unknown") if last_res else "unknown"
+        if live_side == "unknown" and pipeline is not None:
+            live_side = getattr(pipeline.shot_detector, "_ready_baseline_side", "unknown")
 
     side_label = {
         "player1": f"🔴 {game.player1_name} Side (Bottom Baseline)",
@@ -1297,23 +1303,31 @@ def _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder,
         "unknown": "❓ Unknown — Striker not on a valid baseline",
     }.get(live_side, "❓ Unknown")
 
-    identified_owner = {
-        "player1": game.player1_name,
-        "player2": game.player2_name,
-        "unknown": "Waiting for placement…",
-    }.get(live_side, "Waiting…")
+    # Shot owner: derived from baseline (most reliable) or last completed shot record
+    if last_res and last_res.shot is not None and last_res.shot.baseline_side != "unknown":
+        identified_owner = game.player1_name if last_res.shot.baseline_side == "player1" else game.player2_name
+    else:
+        identified_owner = {
+            "player1": game.player1_name,
+            "player2": game.player2_name,
+            "unknown": "Waiting for placement…",
+        }.get(live_side, "Waiting…")
 
     striker_pos_str = "Not detected"
     if last_res and last_res.striker:
         sx, sy = last_res.striker.center
         striker_pos_str = f"({int(sx)}, {int(sy)})"
 
+    # Active turn: always read from game.current_turn (authoritative saved state)
+    active_turn = game.current_turn
+
     with turn_holder.container():
         st.subheader("Match Status & Active Turn")
-        m_col1, m_col2, m_col3 = st.columns(3)
+        m_col1, m_col2, m_col3, m_col4 = st.columns(4)
         m_col1.metric("Detected Baseline", side_label.split("—")[0].strip() if "—" in side_label else side_label)
         m_col2.metric("Striker Position", striker_pos_str)
         m_col3.metric("Identified Shot Owner", identified_owner)
+        m_col4.metric("Active Turn (Authoritative)", game.player1_name if active_turn == "player1" else game.player2_name)
         if live_side == "unknown":
             st.warning("⚠️ Striker baseline not detected. Place striker in baseline (bottom=P1, top=P2) before shooting.")
 
@@ -1416,7 +1430,17 @@ def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_
 
             if result.shot is not None:
                 st.session_state.last_result = result
-                st.toast(f"Shot #{result.shot.shot_number}: {result.verdict.result if result.verdict else 'Complete'}")
+                shot_owner = getattr(result.shot, "baseline_side", "unknown")
+                owner_name = (
+                    pipeline.game.player1_name if shot_owner == "player1"
+                    else pipeline.game.player2_name if shot_owner == "player2"
+                    else "Unknown"
+                )
+                result_label = result.verdict.result if result.verdict else "Complete"
+                st.toast(f"🎯 Shot #{result.shot.shot_number} by {owner_name}: {result_label}")
+
+            # 25 fps pacing – give the CPU a small break between frames
+            time.sleep(0.04)
         else:
             if st.session_state.get("live_active", False):
                 # Continuous live streaming: safely recycle camera and continue

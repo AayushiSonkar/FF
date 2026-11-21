@@ -85,6 +85,7 @@ class FairStrikePipeline:
         self.frame_index = 0
         self._last_striker_center: Optional[Point] = None
         self.event_log: List[Dict[str, Any]] = []
+        self._last_shooter_name: str = ""   # name of the player who took the last completed shot
 
         if turn_manager is not None:
             self.turn_manager = turn_manager
@@ -194,17 +195,18 @@ class FairStrikePipeline:
 
         # Determine 8-state live umpire state & message
         if shot is not None and verdict is not None:
+            shooter_display = self._last_shooter_name or "Unknown Player"
             if verdict.is_foul:
                 live_state = LiveUmpireState.FOUL_CONFIRMED
                 foul_msg = verdict.violations[0].message if verdict.violations else "Rule violation"
-                live_message = f"Foul Confirmed ({verdict.primary_rule_id or 'Foul'}): {foul_msg}"
+                live_message = f"Foul Confirmed ({verdict.primary_rule_id or 'Foul'}): {foul_msg} — {shooter_display}"
             else:
                 live_state = LiveUmpireState.SHOT_COMPLETED
                 if verdict.is_needs_review:
                     review_msg = verdict.needs_review_items[0].message if verdict.needs_review_items else "Review required"
                     live_message = f"Shot Completed (Needs Review): {review_msg}"
                 else:
-                    live_message = f"Shot Completed: Valid shot by {self.turn_manager.current_player_name}."
+                    live_message = f"Shot Completed: Valid shot by {shooter_display}. Next: {self.turn_manager.current_player_name}."
         elif self.shot_detector.state in (ShotState.STRIKER_MOVING, ShotState.OBJECTS_MOVING):
             live_state = LiveUmpireState.SHOT_IN_PROGRESS
             live_message = "Shot in progress – tracking pieces in motion."
@@ -244,29 +246,31 @@ class FairStrikePipeline:
             )
             verdict = Verdict(RESULT_NEEDS_REVIEW, [unverified_outcome] + [o for o in verdict.outcomes if o.status != "FOUL"])
 
-        # --- STRIKER SIDE & TURN INTEGRITY ---
-        # If striker was placed on an opposing baseline that does not match the active turn,
-        # flag as Turn Mismatch (Needs Review) instead of silently overwriting turn or awarding score.
-        if shot.baseline_side in ("player1", "player2") and shot.baseline_side != self.turn_manager.current_turn:
-            mismatch_reason = (
-                f"Turn Mismatch: Striker played from {shot.baseline_side} baseline, "
-                f"but active turn is {self.turn_manager.current_turn} "
-                f"({self.turn_manager.current_player_name}). Needs umpire review."
-            )
-            from src.rules.rule_engine import RuleOutcome, STATUS_NEEDS_REVIEW, RESULT_NEEDS_REVIEW
-            mismatch_outcome = RuleOutcome(
-                rule_id="R_TURN",
-                name="Turn Mismatch",
-                status=STATUS_NEEDS_REVIEW,
-                message=mismatch_reason,
-                limitation="Shot played from wrong baseline relative to active player turn.",
-                evidence={"baseline_side": shot.baseline_side, "expected_turn": self.turn_manager.current_turn},
-            )
-            verdict = Verdict(RESULT_NEEDS_REVIEW, [mismatch_outcome] + [o for o in verdict.outcomes if o.status != "FOUL"])
+        # --- AUTO-SYNC TURN FROM BASELINE DETECTION ---
+        # If the striker baseline clearly identifies a player (player1 or player2),
+        # treat baseline detection as the authoritative shot owner.
+        # Auto-sync the TurnManager to that player instead of blocking with NEEDS_REVIEW.
+        # This handles the real-world case where the starting player in TurnManager
+        # doesn't match who actually shoots first.
+        if shot.baseline_side in ("player1", "player2"):
+            if shot.baseline_side != self.turn_manager.current_turn:
+                old_turn = self.turn_manager.current_turn
+                # Switch TurnManager to the detected player so attribution is correct
+                self.turn_manager.current_turn = shot.baseline_side
+                self.game.current_turn = shot.baseline_side
+                self.log_event(
+                    event_type="TURN_AUTOSYNCED",
+                    message=(
+                        f"TurnManager auto-synced from '{old_turn}' to '{shot.baseline_side}' "
+                        f"based on striker baseline detection. Shot correctly attributed to {shot.baseline_side}."
+                    ),
+                    details={"old_turn": old_turn, "new_turn": shot.baseline_side, "baseline_side": shot.baseline_side},
+                )
 
         prev_turn = self.turn_manager.current_turn
         prev_player_name = self.turn_manager.current_player_name
         prev_player_id = self.turn_manager.current_player_id
+        self._last_shooter_name = prev_player_name  # store for live message display
 
         # Determine reason message
         reason_msg = ""

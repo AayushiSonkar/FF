@@ -20,6 +20,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from src.board.board_calibration import (
     BOARD_VIEW_SIZE,
+    classify_baseline_side_stable,
     get_striker_baseline_side,
     pocket_centers,
     pocket_radius,
@@ -174,9 +175,18 @@ class ShotDetector:
             return None
 
         # Striker was settled and now moved fast → shot is starting; lock in baseline side from READY position
-        locked_side = self._ready_baseline_side  # save before reset clears it
-        locked_pos = self._ready_striker_pos
+        # Use the STABLE classifier (majority-vote over history) to get the most reliable baseline side.
+        # Fall back to per-frame detection only if history is too short.
         locked_history = list(self._ready_positions_history)
+        if locked_history:
+            stable_side = classify_baseline_side_stable(locked_history, min_agreement=0.5)
+        else:
+            stable_side = self._ready_baseline_side
+        # If stable classification fails but we have the striker position clearly, try single-frame
+        if stable_side == "unknown" and self._ready_striker_pos is not None:
+            stable_side = get_striker_baseline_side(self._ready_striker_pos)
+        locked_side = stable_side
+        locked_pos = self._ready_striker_pos
         self._reset_cycle()
         self.state = ShotState.STRIKER_MOVING
         self._start_frame = frame_index
