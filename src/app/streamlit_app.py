@@ -196,6 +196,41 @@ def need_pipeline() -> bool:
     if not need_game():
         return False
     if st.session_state.pipeline is None:
+        from src.board.click_calibration import find_saved_calibrations
+        calib = st.session_state.get("calibration")
+        if calib is None:
+            saved = find_saved_calibrations()
+            if saved:
+                try:
+                    calib = compute_calibration(saved[0].corners, BOARD_VIEW_SIZE)
+                    st.session_state.calibration = calib
+                except ValueError:
+                    calib = None
+        if calib is not None and st.session_state.get("game") is not None:
+            game = st.session_state.game
+            tm = st.session_state.get("turn_manager")
+            if tm is None:
+                tm = TurnManager(
+                    player1_id=getattr(game, "player1_id", "PL-001"),
+                    player1_name=getattr(game, "player1_name", "Player 1"),
+                    player2_id=getattr(game, "player2_id", "PL-002"),
+                    player2_name=getattr(game, "player2_name", "Player 2"),
+                    starting_player=getattr(game, "current_turn", "player1"),
+                    player1_color=getattr(game, "player1_color", "black"),
+                    player2_color=getattr(game, "player2_color", "white"),
+                )
+                st.session_state.turn_manager = tm
+            st.session_state.pipeline = FairStrikePipeline(
+                calib,
+                game,
+                firestore=st.session_state.get("firestore"),
+                queen_color_reference=st.session_state.get("queen_color_reference"),
+                striker_color_reference=st.session_state.get("striker_color_reference"),
+                black_color_reference=st.session_state.get("black_color_reference"),
+                white_color_reference=st.session_state.get("white_color_reference"),
+                turn_manager=tm,
+            )
+            return True
         st.warning("Please calibrate the board first (Calibration page).")
         return False
     return True
@@ -946,6 +981,20 @@ def _apply_calibration(frame: np.ndarray, corners: list) -> None:
     save_corners(game.game_id, ordered)
     save_image(board_view, board_calibrated_path(game.game_id))
     st.session_state.calibration = calibration
+
+    tm = st.session_state.get("turn_manager")
+    if tm is None:
+        tm = TurnManager(
+            player1_id=getattr(game, "player1_id", "PL-001"),
+            player1_name=getattr(game, "player1_name", "Player 1"),
+            player2_id=getattr(game, "player2_id", "PL-002"),
+            player2_name=getattr(game, "player2_name", "Player 2"),
+            starting_player=getattr(game, "current_turn", "player1"),
+            player1_color=getattr(game, "player1_color", "black"),
+            player2_color=getattr(game, "player2_color", "white"),
+        )
+        st.session_state.turn_manager = tm
+
     st.session_state.pipeline = FairStrikePipeline(
         calibration,
         game,
@@ -954,6 +1003,7 @@ def _apply_calibration(frame: np.ndarray, corners: list) -> None:
         striker_color_reference=st.session_state.striker_color_reference,
         black_color_reference=st.session_state.black_color_reference,
         white_color_reference=st.session_state.white_color_reference,
+        turn_manager=tm,
     )
     st.success("Calibration saved! The board view is ready for object detection.")
 

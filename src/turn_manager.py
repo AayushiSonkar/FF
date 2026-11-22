@@ -156,6 +156,16 @@ class TurnManager:
         pocketed = pocketed_coins or []
         turn_end = _now_iso()
 
+        # Synchronize shot counts if start_shot() was not called prior to record_shot_outcome
+        if not self.active_shot_in_progress:
+            self.shot_number = max(self.shot_number, shot_number)
+            if self.current_turn == "player1":
+                self.shots_player1 += 1
+            else:
+                self.shots_player2 += 1
+        else:
+            self.shot_number = max(self.shot_number, shot_number)
+
         score_gain = 0
         own_pocketed = False
 

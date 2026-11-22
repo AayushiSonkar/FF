@@ -45,8 +45,15 @@ class Track:
 class ObjectTracker:
     """Frame-by-frame tracker."""
 
-    def __init__(self, max_distance: float = 45.0, max_missed: int = 30, smoothing: float = 0.6) -> None:
+    def __init__(
+        self,
+        max_distance: float = 45.0,
+        max_missed: int = 30,
+        smoothing: float = 0.6,
+        striker_max_distance: float = 140.0,
+    ) -> None:
         self.max_distance = max_distance
+        self.striker_max_distance = striker_max_distance
         self.max_missed = max_missed
         self.smoothing = smoothing
         self._tracks: Dict[int, Track] = {}
@@ -64,11 +71,12 @@ class ObjectTracker:
         """Update tracks using the detections of a new frame."""
         pairs = []
         for det_i, det in enumerate(detections):
+            thresh = self.striker_max_distance if det.group == "striker" else self.max_distance
             for track in self._tracks.values():
                 if track.group != det.group:
                     continue
                 d = distance(track.position, det.center)
-                if d <= self.max_distance:
+                if d <= thresh:
                     pairs.append((d, det_i, track.track_id))
         pairs.sort()
 
