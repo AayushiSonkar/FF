@@ -28,7 +28,7 @@ import sys  # noqa: E402
 import tempfile  # noqa: E402
 import time  # noqa: E402
 from pathlib import Path  # noqa: E402
-from typing import Callable, Dict, Optional, Union  # noqa: E402
+from typing import Callable, Dict, List, Optional, Tuple, Union  # noqa: E402
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
@@ -43,6 +43,7 @@ Source = Union[int, str]
 WORKER_SCRIPT = Path(__file__).resolve()
 RESTART_PAUSE_SECONDS = 1.5       # a released camera is not restarted sooner than this
 HEARTBEAT_TIMEOUT_SECONDS = 20.0  # the child stops itself if the app stops touching the "alive" file
+RING_BUFFER_SIZE = 8              # rolling chronological frame buffer for catching fast shots
 HINT = (
     "Close other apps that may be using the camera (for example the Windows Camera app or a browser tab), "
     "make sure the phone camera app/client is connected and started, then try again."
@@ -106,6 +107,7 @@ class WorkerCamera:
         self._log = None
         self._last_mtime: Optional[int] = None
         self._last_beat = 0.0
+        self._last_ring_seq: int = 0
 
     @property
     def is_running(self) -> bool:
@@ -120,6 +122,51 @@ class WorkerCamera:
                 os.utime(self._dir / "alive", None)
             except OSError:
                 pass
+
+    def _ring_files(self) -> List[Tuple[int, Path]]:
+        if self._dir is None:
+            return []
+        entries: List[Tuple[int, Path]] = []
+        try:
+            for p in self._dir.iterdir():
+                name = p.name
+                if name.startswith("ring_") and name.endswith(".jpg"):
+                    try:
+                        seq = int(name[5:-4])
+                        entries.append((seq, p))
+                    except ValueError:
+                        continue
+        except OSError:
+            return []
+        entries.sort(key=lambda item: item[0])
+        return entries
+
+    def _validate_frame(self, frame: Optional[np.ndarray]) -> Optional[np.ndarray]:
+        if frame is None:
+            return None
+        if frame.size == 0:
+            self.last_error = "Empty frame received from camera worker."
+            self.last_frame_status = FrameStatus.EMPTY
+            return None
+        h, w = frame.shape[:2]
+        if h < 50 or w < 50:
+            self.last_error = f"Invalid frame size from camera worker: {w}x{h}."
+            self.last_frame_status = FrameStatus.WRONG_SIZE
+            return None
+        return frame
+
+    def _record_valid_frame(self) -> None:
+        self.frames_read += 1
+        self.last_frame_id = self.frames_read
+        self.last_capture_timestamp = time.time()
+        self.last_frame_status = FrameStatus.OK
+
+    def _load_path(self, path: Path) -> Optional[np.ndarray]:
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return None
+        return cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
 
     def _load_latest(self) -> Optional[np.ndarray]:
         path = self._dir / "latest.jpg"
@@ -189,7 +236,55 @@ class WorkerCamera:
         self.first_frame = first
         self.backend_name = getattr(self._backend, "name", "OpenCV default")
         self.last_error = ""
+        ring = self._ring_files()
+        self._last_ring_seq = max(0, ring[-1][0] - 1) if ring else 0
         return True
+
+    def read_pending_frames(self, max_batch: int = 4) -> List[np.ndarray]:
+        """Return up to `max_batch` unread chronological frames from the ring buffer.
+
+        Falls back to single `read_frame()` if the active worker does not write ring files.
+        """
+        if self._proc is None or self._dir is None:
+            self.last_error = "The camera is not running."
+            self.last_frame_status = FrameStatus.CAMERA_FAULT
+            return []
+
+        deadline = self._clock() + 1.0
+        while True:
+            self._beat()
+            ring = self._ring_files()
+            if ring:
+                new_entries = [(seq, p) for seq, p in ring if seq > self._last_ring_seq]
+                if new_entries:
+                    batch = new_entries[-max(1, max_batch):]
+                    frames: List[np.ndarray] = []
+                    for seq, path in batch:
+                        decoded = self._validate_frame(self._load_path(path))
+                        self._last_ring_seq = seq
+                        if decoded is not None:
+                            self._record_valid_frame()
+                            frames.append(decoded)
+                    try:
+                        self._last_mtime = (self._dir / "latest.jpg").stat().st_mtime_ns
+                    except OSError:
+                        pass
+                    if frames:
+                        return frames
+            else:
+                # Worker without ring files (e.g. unit-test fake workers) -> standard path
+                single = self.read_frame()
+                return [single] if single is not None else []
+
+            if not self.is_running:
+                self.last_error = self._failure_message("The camera worker stopped")
+                self.last_frame_status = FrameStatus.CAMERA_FAULT
+                return []
+            if self._clock() > deadline:
+                self.last_error = "No new frame received from the camera worker (the camera may be disconnected)."
+                self.last_frame_status = FrameStatus.STALE
+                return []
+            self._sleep(0.01)
 
     def read_frame(self) -> Optional[np.ndarray]:
         """The newest frame that is newer than the previous one, or None (with last_error set)."""
@@ -205,21 +300,12 @@ class WorkerCamera:
             except OSError:
                 changed = False
             if changed:
-                frame = self._load_latest()
+                frame = self._validate_frame(self._load_latest())
                 if frame is not None:
-                    if frame.size == 0:
-                        self.last_error = "Empty frame received from camera worker."
-                        self.last_frame_status = FrameStatus.EMPTY
-                        return None
-                    h, w = frame.shape[:2]
-                    if h < 50 or w < 50:
-                        self.last_error = f"Invalid frame size from camera worker: {w}x{h}."
-                        self.last_frame_status = FrameStatus.WRONG_SIZE
-                        return None
-                    self.frames_read += 1
-                    self.last_frame_id = self.frames_read
-                    self.last_capture_timestamp = time.time()
-                    self.last_frame_status = FrameStatus.OK
+                    self._record_valid_frame()
+                    ring = self._ring_files()
+                    if ring:
+                        self._last_ring_seq = max(self._last_ring_seq, ring[-1][0])
                     return frame
             if not self.is_running:
                 self.last_error = self._failure_message("The camera worker stopped")
@@ -291,19 +377,31 @@ class WorkerCamera:
 
 
 # ---------------------------------------------------------------------------------------------- child process
-def _publish(out: Path, frame: np.ndarray) -> None:
-    """Write the newest frame atomically (temporary file, then replace)."""
-    ok, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-    if not ok:
-        return
-    temporary = out / "latest.tmp"
-    temporary.write_bytes(buffer.tobytes())
+def _atomic_write_jpg(tmp_path: Path, dest_path: Path, payload: bytes) -> None:
+    tmp_path.write_bytes(payload)
     for _ in range(20):
         try:
-            os.replace(temporary, out / "latest.jpg")
+            os.replace(tmp_path, dest_path)
             return
         except PermissionError:  # Windows: the reader has the file open for a moment
             time.sleep(0.005)
+
+
+def _publish(out: Path, frame: np.ndarray, seq: int = 0) -> None:
+    """Write newest frame atomically to both latest.jpg and chronological ring buffer."""
+    ok, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    if not ok:
+        return
+    payload = buffer.tobytes()
+    _atomic_write_jpg(out / "latest.tmp", out / "latest.jpg", payload)
+    if seq > 0:
+        _atomic_write_jpg(out / "ring.tmp", out / f"ring_{seq:06d}.jpg", payload)
+        stale_seq = seq - RING_BUFFER_SIZE
+        if stale_seq > 0:
+            try:
+                (out / f"ring_{stale_seq:06d}.jpg").unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _heartbeat_expired(out: Path) -> bool:
@@ -331,6 +429,7 @@ def _worker_main(argv=None) -> int:
         return 2
     print(f"WORKER: opened camera source {source} with backend {args.backend}", flush=True)
     failures = 0
+    seq = 0
     try:
         while not (out / "stop").exists():
             if _heartbeat_expired(out):
@@ -339,7 +438,8 @@ def _worker_main(argv=None) -> int:
             ok, frame = capture.read()
             if ok and frame is not None and frame.size:
                 failures = 0
-                _publish(out, frame)
+                seq += 1
+                _publish(out, frame, seq)
             else:
                 failures += 1
                 if args.loop and isinstance(source, str):

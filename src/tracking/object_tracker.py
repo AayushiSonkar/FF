@@ -108,8 +108,16 @@ class ObjectTracker:
 
     def _update_track(self, track: Track, det: Detection, frame_index: int) -> None:
         frames = max(1, frame_index - track.last_seen)
-        raw_vx = (det.center[0] - track.position[0]) / frames
-        raw_vy = (det.center[1] - track.position[1]) / frames
+        dx = det.center[0] - track.position[0]
+        dy = det.center[1] - track.position[1]
+        step_dist = math.hypot(dx, dy)
+        # Filter sub-pixel / HoughCircles quantization jitter (<= 1.8 px/frame)
+        # so stationary pieces decay to zero speed instead of oscillating near thresholds.
+        if step_dist <= 1.8 * frames:
+            raw_vx, raw_vy = 0.0, 0.0
+        else:
+            raw_vx = dx / frames
+            raw_vy = dy / frames
         a = self.smoothing
         track.velocity = (a * raw_vx + (1 - a) * track.velocity[0], a * raw_vy + (1 - a) * track.velocity[1])
         track.position = det.center

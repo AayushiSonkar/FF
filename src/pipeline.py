@@ -238,6 +238,22 @@ class FairStrikePipeline:
             striker.confidence if striker else 0.0,
         )
 
+        # Auto-sync active player turn at match start (before any shot has completed)
+        # while in READY state if striker is stably placed on a baseline.
+        # Once shots have been recorded, rule-driven turn handoffs stay intact until a shot actually fires.
+        if len(self.game.shots) == 0 and self.shot_detector.state == ShotState.READY and striker is not None:
+            if diag.classification in ("player1", "player2") and diag.confidence >= 0.5:
+                if getattr(self.shot_detector, "_ready_still_frames", 0) >= 2:
+                    if self.turn_manager.current_turn != diag.classification:
+                        old_turn = self.turn_manager.current_turn
+                        self.turn_manager.current_turn = diag.classification
+                        self.game.current_turn = diag.classification
+                        self.log_event(
+                            event_type="TURN_AUTOSYNCED_READY",
+                            message=f"Active turn synced to {diag.classification} ({self.turn_manager.current_player_name}) based on striker placement.",
+                            details={"old_turn": old_turn, "new_turn": diag.classification, "confidence": diag.confidence},
+                        )
+
         # Live baseline side of the striker in THIS frame:
         # 1. If a shot is in progress, use the locked shot baseline side (authoritative shot owner)
         # 2. If striker is detected in this frame, use diag.classification (authoritative geometric truth)

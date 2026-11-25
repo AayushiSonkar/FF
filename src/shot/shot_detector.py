@@ -37,10 +37,10 @@ class ShotState(str, Enum):
 
 @dataclass(frozen=True)
 class ShotParams:
-    move_threshold: float = 3.0   # px/frame: above this = "moving"
-    stop_threshold: float = 2.0   # px/frame: below this = "stopped" (filters camera noise 0.5-1.8px)
-    stop_frames: int = 5          # consecutive still frames required to confirm shot completion
-    max_shot_frames: int = 150    # maximum shot duration (~6s at 25fps) before forced completion
+    move_threshold: float = 3.5   # px/frame: above this = "moving"
+    stop_threshold: float = 2.6   # px/frame: below this = "stopped" (filters camera noise 0.5-2.2px)
+    stop_frames: int = 4          # consecutive still frames required to confirm shot completion
+    max_shot_frames: int = 100    # maximum shot duration (~4s at 25fps) before forced completion
 
 
 @dataclass
@@ -102,6 +102,7 @@ class ShotDetector:
         self._coin_ids_before: List[int] = []
         self._coin_kinds: Dict[int, str] = {}
         self._last_coin_positions: Dict[int, Point] = {}
+        self._coin_start_positions: Dict[int, Point] = {}
         self._shot_baseline_side: str = "unknown"   # locked when shot starts
         self._frame_drop_detected: bool = False
         self._last_frame_index: Optional[int] = None
@@ -188,7 +189,7 @@ class ShotDetector:
         # the previous settled position to a new one), it is a hand-carrying event,
         # not a shot being taken from the settled position.
         # A real shot starts from the settled spot and moves gradually; a hand carry
-        # causes the tracker to see the striker jump > 60px in a single frame.
+        # causes the tracker to see the striker jump > 90px in a single frame.
         if striker is not None and striker.visible:
             jump = distance(self._ready_striker_pos, striker.position)
             if jump > 90.0:
@@ -223,6 +224,7 @@ class ShotDetector:
         self._last_striker_pos = striker.position
         self._start_striker_pos = locked_pos
         self._coin_ids_before = list(self._ready_coin_ids) or [c.track_id for c in coins]
+        self._coin_start_positions = {c.track_id: c.position for c in coins if c.visible}
         for c in coins:
             self._coin_kinds[c.track_id] = c.kind
             self._last_coin_positions[c.track_id] = c.position
@@ -271,39 +273,60 @@ class ShotDetector:
             self._ready_baseline_side = "unknown"
         return None
 
+    @staticmethod
+    def _is_track_moving(track: Optional[Track], threshold: float) -> bool:
+        """Return True if track exhibits real motion above `threshold`, filtering stationary jitter."""
+        if track is None or not track.visible:
+            return False
+        if track.speed <= threshold:
+            return False
+        # When tracker position history is available, confirm the object is actually
+        # translating rather than oscillating in place within a tiny Hough/camera jitter box.
+        history = getattr(track, "history", None)
+        if history is not None and len(history) >= 3 and track.speed < 8.0:
+            recent = history[-3:]
+            max_spread = max(
+                distance(recent[i], recent[j])
+                for i in range(len(recent))
+                for j in range(i + 1, len(recent))
+            )
+            if max_spread <= 4.5:
+                return False
+        return True
+
     def _update_objects_moving(self, striker: Optional[Track], coins: List[Track], frame_index: int) -> Optional[ShotInfo]:
         for c in coins:
             if c.visible:
                 self._last_coin_positions[c.track_id] = c.position
                 self._coin_kinds[c.track_id] = c.kind
+                # A coin is disturbed if its speed exceeds move_threshold or it moved > 10px from start
+                start_p = self._coin_start_positions.get(c.track_id)
+                if c.speed > self.params.move_threshold or (start_p and distance(c.position, start_p) > 10.0):
+                    self._moved_coins.add(c.track_id)
 
         # --- MOTION CHECK: robustly check pieces actually in motion ---
         # 1. Striker: check any visible striker (survives track ID reassignment on bounce)
-        striker_moving = (
-            striker is not None
-            and striker.visible
-            and striker.speed > self.params.stop_threshold
-        )
+        striker_moving = self._is_track_moving(striker, self.params.stop_threshold)
         # 2. Coins that were disturbed during this shot
-        for c in coins:
-            if c.visible and c.speed > self.params.move_threshold:
-                self._moved_coins.add(c.track_id)
-
         shot_coins_moving = any(
-            c.speed > self.params.stop_threshold
+            self._is_track_moving(c, self.params.stop_threshold)
             for c in coins
             if c.visible and c.track_id in self._moved_coins
         )
-        # 3. Any freshly struck coin moving fast (speed > 3.0)
+        # 3. Any secondary collision: genuine high-velocity movement on undisturbed coins
         fast_coin_moving = any(
-            c.speed > 3.0
+            self._is_track_moving(c, 5.0)
             for c in coins
             if c.visible and c.track_id not in self._moved_coins
         )
         moving = striker_moving or shot_coins_moving or fast_coin_moving
-        # NOTE: stationary background coins with camera jitter (< 2.0 px/frame) are cleanly filtered out.
 
-        self._still_frames = 0 if moving else self._still_frames + 1
+        # Simple still-frame counter: thresholds (stop_threshold=2.6) already sit above
+        # realistic centroid noise (≤2.3 px/f), so a hard-reset on motion is correct here.
+        if moving:
+            self._still_frames = 0
+        else:
+            self._still_frames += 1
 
         timed_out = frame_index - self._start_frame > self.params.max_shot_frames
         if self._still_frames >= self.params.stop_frames or timed_out:
@@ -312,9 +335,7 @@ class ShotDetector:
 
     def _finish(self, striker: Optional[Track], coins: List[Track], frame_index: int, status: str) -> ShotInfo:
         visible_ids = {c.track_id for c in coins}
-        striker_visible = bool(
-            striker is not None and striker.track_id == self._striker_id and striker.visible
-        )
+        striker_visible = bool(striker is not None and striker.visible)
         anomalies = ["timeout"] if status == "timeout" else []
         if self._start_striker_pos is None:
             anomalies.append("striker_start_unknown")

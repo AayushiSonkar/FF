@@ -237,6 +237,11 @@ class CameraManager:
         self.last_frame_status = FrameStatus.OK
         return frame
 
+    def read_pending_frames(self, max_batch: int = 1) -> List[np.ndarray]:
+        """Return available new frames as a list (single latest frame for direct OpenCV capture)."""
+        frame = self.read_frame()
+        return [frame] if frame is not None else []
+
     def _latest_frame_after_settle(self) -> Optional[np.ndarray]:
         """Keep reading for the settle time and return the latest frame (not the very first one)."""
         settle = SETTLE_SECONDS if self._settle_seconds is None else self._settle_seconds

@@ -1593,7 +1593,11 @@ def _render_diagnostics_panel(result, game, pipeline, holder) -> None:
                 rows.append(("5. Striker Coordinates", badge("WAITING"), "N/A — striker not detected", ""))
 
             # 6. Baseline classification
-            bl_map = {"player1": "BOTTOM → Player 1", "player2": "TOP → Player 2", "unknown": "UNKNOWN"}
+            bl_map = {
+                "player1": f"BOTTOM → Player 1 ({game.player1_name})" if game else "BOTTOM → Player 1",
+                "player2": f"TOP → Player 2 ({game.player2_name})" if game else "TOP → Player 2",
+                "unknown": "UNKNOWN",
+            }
             if not striker:
                 rows.append(("6. Baseline Classification", badge("WAITING"),
                               "UNKNOWN — striker not detected in current frame",
@@ -1730,8 +1734,9 @@ def _render_diagnostics_panel(result, game, pipeline, holder) -> None:
         # 13. Active player
         if game:
             actor = game.player1_name if game.current_turn == "player1" else game.player2_name
+            side_lbl = "Bottom" if game.current_turn == "player1" else "Top"
             rows.append(("13. Active Player (Turn)", badge("PASS"),
-                          f"{actor} ({game.current_turn.upper()})", ""))
+                          f"{actor} ({game.current_turn.upper()} / {side_lbl})", ""))
         else:
             rows.append(("13. Active Player (Turn)", badge("FAIL"), "No game", ""))
 
@@ -1766,7 +1771,17 @@ def _render_diagnostics_panel(result, game, pipeline, holder) -> None:
                      })
 
 
-def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_holder, status_holder, turn_holder=None, scoreboard_holder=None, ledger_holder=None, diag_holder=None) -> None:
+def _render_live_header(game, header_holder) -> None:
+    if game is None or header_holder is None:
+        return
+    current_actor = game.current_player_name
+    side_lbl = "Bottom" if game.current_turn == "player1" else "Top"
+    header_holder.markdown(
+        f"#### Match `{game.game_id}` — Status: **{game.status.upper()}** | 🎯 Active Turn: **{current_actor} ({side_lbl})**"
+    )
+
+
+def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_holder, status_holder, turn_holder=None, scoreboard_holder=None, ledger_holder=None, diag_holder=None, header_holder=None) -> None:
     import time
     manager = build_manager()
     if manager is None:
@@ -1779,43 +1794,62 @@ def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_
             return
         st.session_state.camera_status = "Streaming"
         status_holder.success(f"Live detection running on camera {manager.source} ({manager.backend_name}). Press 'Stop Camera' to pause.")
-        
+        _render_live_header(pipeline.game, header_holder)
+
         if turn_holder and scoreboard_holder and ledger_holder:
             _render_live_scoreboard_view(pipeline.game, pipeline, turn_holder, scoreboard_holder, ledger_holder, st.session_state.get("last_result"))
 
         _released = False
         for _ in range(max_frames):
-            frame = manager.read_frame()
-            if frame is None:
-                st_stat = getattr(manager, "last_frame_status", "READ_FAILED")
-                st_code = getattr(st_stat, "value", str(st_stat))
-                st.session_state.camera_status = f"Camera {st_code}"
-                status_holder.error(f"{st_code}: {manager.last_error or 'Empty frame received from camera stream.'}")
-                break
-            st.session_state.latest_frame = frame
-            st.session_state.latest_frame_idx = getattr(st.session_state, "latest_frame_idx", 0) + 1
-            st.session_state.latest_frame_time = time.strftime("%H:%M:%S")
-            result = pipeline.process_frame(frame)
-            # Always persist latest frame result so diagnostics and scoreboard never show stale data
-            st.session_state.last_result = result
+            # --- Fast shot capture: drain up to 4 pending ring-buffer frames per Streamlit ---
+            # iteration so that rapid shots (multiple frames captured between UI redraws) are
+            # never silently skipped. Falls back to a single read_frame() for in-process cameras.
+            if hasattr(manager, "read_pending_frames"):
+                frames_batch = manager.read_pending_frames(max_batch=4)
+                if not frames_batch:
+                    st_stat = getattr(manager, "last_frame_status", "READ_FAILED")
+                    st_code = getattr(st_stat, "value", str(st_stat))
+                    st.session_state.camera_status = f"Camera {st_code}"
+                    status_holder.error(f"{st_code}: {manager.last_error or 'Empty frame received from camera stream.'}")
+                    break
+            else:
+                single = manager.read_frame()
+                if single is None:
+                    st_stat = getattr(manager, "last_frame_status", "READ_FAILED")
+                    st_code = getattr(st_stat, "value", str(st_stat))
+                    st.session_state.camera_status = f"Camera {st_code}"
+                    status_holder.error(f"{st_code}: {manager.last_error or 'Empty frame received from camera stream.'}")
+                    break
+                frames_batch = [single]
+
+            for frame in frames_batch:
+                st.session_state.latest_frame = frame
+                st.session_state.latest_frame_idx = getattr(st.session_state, "latest_frame_idx", 0) + 1
+                st.session_state.latest_frame_time = time.strftime("%H:%M:%S")
+                result = pipeline.process_frame(frame)
+                # Always persist latest frame result so diagnostics and scoreboard never show stale data
+                st.session_state.last_result = result
+
+                if result.shot is not None:
+                    shot_owner = getattr(result.shot, "baseline_side", "unknown")
+                    owner_name = (
+                        pipeline.game.player1_name if shot_owner == "player1"
+                        else pipeline.game.player2_name if shot_owner == "player2"
+                        else "Unknown"
+                    )
+                    result_label = result.verdict.result if result.verdict else "Complete"
+                    st.toast(f"🎯 Shot #{result.shot.shot_number} by {owner_name}: {result_label}")
+
+            # Update UI once per Streamlit iteration (after processing all batch frames)
             image_holder.image(result.annotated, channels="BGR", width=580)
             info_holder.markdown(_show_status(result))
+            _render_live_header(pipeline.game, header_holder)
 
             if turn_holder and scoreboard_holder and ledger_holder:
                 _render_live_scoreboard_view(pipeline.game, pipeline, turn_holder, scoreboard_holder, ledger_holder, result)
 
             if diag_holder is not None:
                 _render_diagnostics_panel(result, pipeline.game, pipeline, diag_holder)
-
-            if result.shot is not None:
-                shot_owner = getattr(result.shot, "baseline_side", "unknown")
-                owner_name = (
-                    pipeline.game.player1_name if shot_owner == "player1"
-                    else pipeline.game.player2_name if shot_owner == "player2"
-                    else "Unknown"
-                )
-                result_label = result.verdict.result if result.verdict else "Complete"
-                st.toast(f"🎯 Shot #{result.shot.shot_number} by {owner_name}: {result_label}")
 
             # 25 fps pacing – give the CPU a small break between frames
             time.sleep(0.04)
@@ -1869,12 +1903,8 @@ def page_live_detection() -> None:
     # =========================================================================
     # 1. TOP: Match ID, Status & Quick Overview
     # =========================================================================
-    p1_active = (game.current_turn == "player1") if game else True
-    current_actor = game.current_player_name if game else "Player 1"
-
-    st.markdown(
-        f"#### Match `{game.game_id}` — Status: **{game.status.upper()}** | 🎯 Active Turn: **{current_actor}**"
-    )
+    header_holder = st.empty()
+    _render_live_header(game, header_holder)
 
     # Phone Camera & Video Source selection panel (collapsed)
     with st.expander("📱 Video Source / Phone Camera Settings", expanded=False):
@@ -2059,13 +2089,14 @@ def page_live_detection() -> None:
             )
             info_holder.markdown(_show_status(result))
             status_holder.success(f"Analysis complete on {source_desc}.")
+            _render_live_header(game, header_holder)
             _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder, ledger_holder, result)
             _render_diagnostics_panel(result, game, pipeline, diag_holder)
         else:
             status_holder.warning("No frame available to analyze. Please connect camera or upload a frame on the Camera / Board page.")
 
     if st.session_state.live_active:
-        _run_live(pipeline, max_frames, image_holder, info_holder, status_holder, turn_holder, scoreboard_holder, ledger_holder, diag_holder)
+        _run_live(pipeline, max_frames, image_holder, info_holder, status_holder, turn_holder, scoreboard_holder, ledger_holder, diag_holder, header_holder=header_holder)
     elif target_frame is None:
         # Render static view when not streaming and no manual frame was analyzed this turn
         _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder, ledger_holder, st.session_state.get("last_result"))
