@@ -38,9 +38,9 @@ class ShotState(str, Enum):
 @dataclass(frozen=True)
 class ShotParams:
     move_threshold: float = 3.0   # px/frame: above this = "moving"
-    stop_threshold: float = 1.0   # px/frame: below this = "stopped"
-    stop_frames: int = 6          # itne frames lagataar ruka = shot complete
-    max_shot_frames: int = 300    # isse lamba shot = timeout
+    stop_threshold: float = 2.0   # px/frame: below this = "stopped" (filters camera noise 0.5-1.8px)
+    stop_frames: int = 5          # consecutive still frames required to confirm shot completion
+    max_shot_frames: int = 150    # maximum shot duration (~6s at 25fps) before forced completion
 
 
 @dataclass
@@ -103,6 +103,8 @@ class ShotDetector:
         self._coin_kinds: Dict[int, str] = {}
         self._last_coin_positions: Dict[int, Point] = {}
         self._shot_baseline_side: str = "unknown"   # locked when shot starts
+        self._frame_drop_detected: bool = False
+        self._last_frame_index: Optional[int] = None
 
     def reset(self) -> None:
         self.state = ShotState.READY
@@ -128,6 +130,11 @@ class ShotDetector:
 
     def update(self, tracks: Sequence[Track], frame_index: int) -> Optional[ShotInfo]:
         """Call once per frame. Returns ShotInfo when a shot ends, otherwise None."""
+        if getattr(self, "_last_frame_index", None) is not None:
+            if frame_index - self._last_frame_index > 2:
+                self._frame_drop_detected = True
+        self._last_frame_index = frame_index
+
         striker = self._pick_striker(tracks)
         coins = [t for t in tracks if t.group == "coin"]
         visible_coins = [c for c in coins if c.visible]
@@ -135,10 +142,10 @@ class ShotDetector:
         if self.state == ShotState.READY:
             return self._update_ready(striker, visible_coins, frame_index)
 
-        if striker is not None and striker.track_id == self._striker_id:
-            if striker.visible:
-                self._last_striker_pos = striker.position
-                self._max_striker_speed = max(self._max_striker_speed, striker.speed)
+        if striker is not None and striker.visible:
+            self._striker_id = striker.track_id
+            self._last_striker_pos = striker.position
+            self._max_striker_speed = max(self._max_striker_speed, striker.speed)
         for coin in visible_coins:
             if coin.speed > self.params.move_threshold:
                 self._moved_coins.add(coin.track_id)
@@ -171,8 +178,27 @@ class ShotDetector:
         # Striker moved fast -> only start shot if striker was settled/still before
         # If striker was never settled (e.g. hand carrying across board or fast jitter on appearance),
         # ignore this motion and do NOT start a shot.
+        # Note: baseline_side may be "unknown" here (wrong placement) – that is handled downstream
+        # by the rule engine (R002 foul). We only block shots where the striker was NEVER settled.
         if self._ready_still_frames < 2 or self._ready_striker_pos is None:
             return None
+
+        # Guard against tracker jumps: if the striker's current fast-moving position
+        # is very far from where it was settled (e.g. hand carried the striker from
+        # the previous settled position to a new one), it is a hand-carrying event,
+        # not a shot being taken from the settled position.
+        # A real shot starts from the settled spot and moves gradually; a hand carry
+        # causes the tracker to see the striker jump > 60px in a single frame.
+        if striker is not None and striker.visible:
+            jump = distance(self._ready_striker_pos, striker.position)
+            if jump > 90.0:
+                # Tracker jump: hand carried the striker to a new position.
+                # Reset so the new position can settle before a shot can begin.
+                self._ready_still_frames = 0
+                self._ready_striker_pos = None
+                self._ready_positions_history = []
+                self._ready_baseline_side = "unknown"
+                return None
 
         # Striker was settled and now moved fast → shot is starting; lock in baseline side from READY position
         # Use the STABLE classifier (majority-vote over history) to get the most reliable baseline side.
@@ -185,6 +211,8 @@ class ShotDetector:
         # If stable classification fails but we have the striker position clearly, try single-frame
         if stable_side == "unknown" and self._ready_striker_pos is not None:
             stable_side = get_striker_baseline_side(self._ready_striker_pos)
+        if stable_side == "unknown" and striker is not None and getattr(striker, "position", None) is not None:
+            stable_side = get_striker_baseline_side(striker.position)
         locked_side = stable_side
         locked_pos = self._ready_striker_pos
         self._reset_cycle()
@@ -213,17 +241,29 @@ class ShotDetector:
         if self._start_striker_pos and striker and striker.visible:
             disp = distance(self._start_striker_pos, striker.position)
 
-        # Transition to objects moving if coins moved, striker vanished, or striker was flicked from a valid baseline
-        is_baseline_shot = (self._shot_baseline_side in ("player1", "player2")) and (disp > 30.0 or self._max_striker_speed >= 7.0)
-        if self._moved_coins or striker_gone or is_baseline_shot:
+        # Determine if this is a genuine shot (not just a placement adjustment or brief occlusion):
+        # A real shot requires EITHER coins to have moved, significant striker displacement,
+        # high striker speed, OR striker truly gone at speed (not just momentary hand occlusion at low speed).
+        is_real_shot = (
+            bool(self._moved_coins)                              # a coin was disturbed
+            or disp >= 25.0                                      # striker travelled far from start
+            or self._max_striker_speed >= 7.0                   # striker was flicked fast
+            or (striker_gone and self._max_striker_speed >= 5.0) # striker gone only if it was moving quickly
+        )
+
+        if is_real_shot:
             self.state = ShotState.OBJECTS_MOVING
             self._still_frames = 0
             return self._update_objects_moving(striker, coins, frame_index)
-        if striker.speed < self.params.stop_threshold:
+
+        # Not a real shot yet. If striker has stopped (slow/stationary), cancel and return to READY.
+        if not striker_gone and striker.speed < self.params.stop_threshold:
             self._still_frames += 1
         else:
             self._still_frames = 0
-        if self._still_frames >= self.params.stop_frames:  # not a shot, the striker was only moved
+
+        if self._still_frames >= self.params.stop_frames:
+            # Striker barely moved then stopped – treat as placement adjustment, not a shot.
             self.state = ShotState.READY
             self._reset_cycle()
             self._ready_striker_pos = None
@@ -236,9 +276,33 @@ class ShotDetector:
             if c.visible:
                 self._last_coin_positions[c.track_id] = c.position
                 self._coin_kinds[c.track_id] = c.kind
-        moving = any(c.speed > self.params.stop_threshold for c in coins)
-        if striker is not None and striker.track_id == self._striker_id and striker.visible:
-            moving = moving or striker.speed > self.params.stop_threshold
+
+        # --- MOTION CHECK: robustly check pieces actually in motion ---
+        # 1. Striker: check any visible striker (survives track ID reassignment on bounce)
+        striker_moving = (
+            striker is not None
+            and striker.visible
+            and striker.speed > self.params.stop_threshold
+        )
+        # 2. Coins that were disturbed during this shot
+        for c in coins:
+            if c.visible and c.speed > self.params.move_threshold:
+                self._moved_coins.add(c.track_id)
+
+        shot_coins_moving = any(
+            c.speed > self.params.stop_threshold
+            for c in coins
+            if c.visible and c.track_id in self._moved_coins
+        )
+        # 3. Any freshly struck coin moving fast (speed > 3.0)
+        fast_coin_moving = any(
+            c.speed > 3.0
+            for c in coins
+            if c.visible and c.track_id not in self._moved_coins
+        )
+        moving = striker_moving or shot_coins_moving or fast_coin_moving
+        # NOTE: stationary background coins with camera jitter (< 2.0 px/frame) are cleanly filtered out.
+
         self._still_frames = 0 if moving else self._still_frames + 1
 
         timed_out = frame_index - self._start_frame > self.params.max_shot_frames
@@ -254,6 +318,11 @@ class ShotDetector:
         anomalies = ["timeout"] if status == "timeout" else []
         if self._start_striker_pos is None:
             anomalies.append("striker_start_unknown")
+        if not striker_visible:
+            if self._max_striker_speed < 2.5:
+                anomalies.append("hand_occlusion")
+            if getattr(self, "_frame_drop_detected", False):
+                anomalies.append("frame_drop")
 
         lost_ids = sorted(set(self._coin_ids_before) - visible_ids)
 

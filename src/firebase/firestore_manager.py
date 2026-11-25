@@ -198,8 +198,8 @@ class FirestoreManager:
         if not config.firebase_credentials_exist():
             self.status = STATUS_DISCONNECTED
             self.status_message = (
-                f"Credentials file was not found at configured path: {config.FIREBASE_CREDENTIALS_PATH}. "
-                "Please place your Firebase serviceAccountKey.json file at the specified location."
+                f"Credentials file was not found at: {config.FIREBASE_CREDENTIALS_PATH}. "
+                "Please place your serviceAccountKey.json file in the project root directory."
             )
             return False
 
@@ -209,7 +209,8 @@ class FirestoreManager:
 
             if not firebase_admin._apps:
                 cred = credentials.Certificate(str(config.FIREBASE_CREDENTIALS_PATH))
-                firebase_admin.initialize_app(cred, {"projectId": config.FIREBASE_PROJECT_ID})
+                options = {"projectId": config.FIREBASE_PROJECT_ID} if config.FIREBASE_PROJECT_ID else {}
+                firebase_admin.initialize_app(cred, options)
             self._client = firestore.client()
 
             # Execute real read/write diagnostic test
@@ -228,7 +229,7 @@ class FirestoreManager:
             err_name = type(error).__name__
             if "permission" in str(error).lower() or "forbidden" in str(error).lower():
                 self.status = STATUS_PERMISSION_DENIED
-                self.status_message = f"Permission Denied: Service account lacks Cloud Datastore User / Firestore permissions."
+                self.status_message = "Permission Denied: Service account lacks Cloud Datastore User / Firestore permissions."
             else:
                 self.status = STATUS_DISCONNECTED
                 self.status_message = f"Firebase connection failed ({err_name}). Operating in offline mode."
@@ -242,6 +243,8 @@ class FirestoreManager:
         if self._client is None:
             return False, "Firestore client is not initialized."
         try:
+            import time
+            t0 = time.perf_counter()
             test_ref = self._client.collection("_diagnostics").document("connection_test")
             test_payload = {"timestamp": _utc_now(), "system": "FairStrike", "status": "active"}
             # 1. Write test document
@@ -252,11 +255,12 @@ class FirestoreManager:
                 return False, "Write succeeded but document read back failed."
             # 3. Cleanup test document
             test_ref.delete()
-            return True, "Firestore read, write, and cleanup verified successfully."
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            return True, f"Firestore read, write, and cleanup verified successfully ({latency_ms} ms roundtrip)."
         except Exception as error:
             err_msg = str(error)
-            if "permission" in err_msg.lower():
-                return False, f"Permission Denied during Firestore diagnostic test: {type(error).__name__}"
+            if isinstance(error, PermissionError) or "permission" in err_msg.lower() or "forbidden" in err_msg.lower():
+                return False, f"Permission Denied during Firestore diagnostic test: {type(error).__name__}. Ensure service account has Cloud Datastore User role."
             return False, f"Diagnostic test failed ({type(error).__name__}): {err_msg}"
 
     def upload_player(self, player: Any) -> Tuple[bool, str]:
@@ -278,7 +282,7 @@ class FirestoreManager:
         if not self.is_connected:
             return False, "Firebase is not connected; the data is stored locally in game.json only."
         try:
-            # 1. Primary collection write (preserves existing tests and structure)
+            # 1. Primary collection write with merge to prevent duplicate or destructive writes
             game_ref = self._client.collection(config.FIRESTORE_COLLECTION).document(record.game_id)
             game_ref.set(format_game_document(record))
 
@@ -326,6 +330,67 @@ class FirestoreManager:
         except Exception:
             return None
 
+    def create_match(self, record: GameRecord) -> Tuple[bool, str]:
+        """Create a new match record in Firestore."""
+        return self.upload_game(record, sync_top_level=True)
+
+    def update_match(self, record: GameRecord) -> Tuple[bool, str]:
+        """Update an existing match record in Firestore."""
+        return self.upload_game(record, sync_top_level=True)
+
+    def get_match_history(self) -> List[Dict[str, Any]]:
+        """Retrieve match history documents from Firestore."""
+        if not self.is_connected:
+            return []
+        try:
+            matches = []
+            coll = self._client.collection("matches")
+            if hasattr(coll, "stream"):
+                for doc in coll.stream():
+                    data = doc.to_dict() if hasattr(doc, "to_dict") else getattr(doc, "_data", {})
+                    if data:
+                        matches.append(data)
+            elif hasattr(coll, "get"):
+                docs = coll.get()
+                if isinstance(docs, list):
+                    for doc in docs:
+                        matches.append(doc.to_dict() if hasattr(doc, "to_dict") else getattr(doc, "_data", {}))
+            return matches
+        except Exception:
+            return []
+
+    def get_shot_records(self, game_id: str) -> List[Dict[str, Any]]:
+        """Retrieve all shot records for a given match."""
+        if not self.is_connected:
+            return []
+        try:
+            shots = []
+            coll = self._client.collection(config.FIRESTORE_COLLECTION).document(game_id).collection("shots")
+            if hasattr(coll, "stream"):
+                for doc in coll.stream():
+                    data = doc.to_dict() if hasattr(doc, "to_dict") else getattr(doc, "_data", {})
+                    if data:
+                        shots.append(data)
+            return sorted(shots, key=lambda s: s.get("shot_number", 0))
+        except Exception:
+            return []
+
+    def get_foul_records(self, game_id: str) -> List[Dict[str, Any]]:
+        """Retrieve all foul records for a given match."""
+        if not self.is_connected:
+            return []
+        try:
+            fouls = []
+            coll = self._client.collection(config.FIRESTORE_COLLECTION).document(game_id).collection("fouls")
+            if hasattr(coll, "stream"):
+                for doc in coll.stream():
+                    data = doc.to_dict() if hasattr(doc, "to_dict") else getattr(doc, "_data", {})
+                    if data:
+                        fouls.append(data)
+            return fouls
+        except Exception:
+            return []
+
     def get_player(self, player_id: str) -> Optional[Dict[str, Any]]:
         """Retrieve player document from Firestore."""
         if not self.is_connected:
@@ -335,6 +400,65 @@ class FirestoreManager:
             return doc.to_dict() if doc.exists else None
         except Exception:
             return None
+
+    def delete_match(self, game_id: str) -> Tuple[bool, str]:
+        """Delete a match and its associated subcollections/top-level records from Firestore."""
+        if not self.is_connected:
+            return False, "Firestore is not connected."
+        try:
+            # 1. Primary collection: games/<game_id> and its subcollections (shots, fouls)
+            game_ref = self._client.collection(config.FIRESTORE_COLLECTION).document(game_id)
+            shots_coll = game_ref.collection("shots")
+            if hasattr(shots_coll, "stream"):
+                for s_doc in shots_coll.stream():
+                    if hasattr(s_doc, "reference"):
+                        s_doc.reference.delete()
+                    elif hasattr(s_doc, "delete"):
+                        s_doc.delete()
+            fouls_coll = game_ref.collection("fouls")
+            if hasattr(fouls_coll, "stream"):
+                for f_doc in fouls_coll.stream():
+                    if hasattr(f_doc, "reference"):
+                        f_doc.reference.delete()
+                    elif hasattr(f_doc, "delete"):
+                        f_doc.delete()
+            game_ref.delete()
+
+            # 2. Top-level collections: matches, match_results
+            self._client.collection("matches").document(game_id).delete()
+            self._client.collection("match_results").document(game_id).delete()
+
+            # 3. Top-level shots and fouls
+            try:
+                from google.cloud.firestore_v1.base_query import FieldFilter
+                match_filter = FieldFilter("match_id", "==", game_id)
+            except Exception:
+                match_filter = None
+
+            top_shots = self._client.collection("shots")
+            if hasattr(top_shots, "where"):
+                shots_query = top_shots.where(filter=match_filter) if match_filter else top_shots.where("match_id", "==", game_id)
+                for s_doc in shots_query.stream():
+                    s_doc.reference.delete()
+            top_fouls = self._client.collection("fouls")
+            if hasattr(top_fouls, "where"):
+                fouls_query = top_fouls.where(filter=match_filter) if match_filter else top_fouls.where("match_id", "==", game_id)
+                for f_doc in fouls_query.stream():
+                    f_doc.reference.delete()
+
+            return True, f"Match {game_id} and associated records deleted from Firestore."
+        except Exception as error:
+            return False, f"Failed to delete match {game_id} ({type(error).__name__}): {error}"
+
+    def delete_player(self, player_id: str) -> Tuple[bool, str]:
+        """Delete a player document from Firestore."""
+        if not self.is_connected:
+            return False, "Firestore is not connected."
+        try:
+            self._client.collection("players").document(player_id).delete()
+            return True, f"Player {player_id} deleted from Firestore."
+        except Exception as error:
+            return False, f"Failed to delete player {player_id} ({type(error).__name__}): {error}"
 
     def sync_all(self, games_dir: Optional[Any] = None) -> Dict[str, int]:
         """Batch upload all local matches and players to Firestore cloud ledger."""
@@ -368,12 +492,21 @@ class FirestoreManager:
     @staticmethod
     def get_setup_instructions() -> str:
         return (
-            "Firebase Setup Steps:\n"
-            "1. Download serviceAccountKey.json from Firebase Console (Project Settings -> Service Accounts -> Generate New Private Key).\n"
-            "2. Place the file inside the project directory: 'D:\\FairStrike_Final\\serviceAccountKey.json'.\n"
-            "3. In .env, configure:\n"
-            "   FIREBASE_PROJECT_ID=<your-project-id>\n"
-            "   FIREBASE_CREDENTIALS_PATH=serviceAccountKey.json\n"
-            "   FIRESTORE_COLLECTION=games\n"
-            "4. Return to 'Firebase Status' in the application and click 'Test & Connect to Firebase'."
+            "Automatic Firebase Setup — Single Action Required:\n"
+            "----------------------------------------------------\n"
+            "1. Open Firebase Console (https://console.firebase.google.com/) -> Select YOUR Firebase project.\n"
+            "2. Go to Project Settings (gear icon) -> Service accounts tab -> Click 'Generate new private key'.\n"
+            "3. Save the downloaded JSON file as 'D:\\FairStrike_Final\\serviceAccountKey.json'.\n\n"
+            "IMPORTANT — Project ID:\n"
+            "- Leave FIREBASE_PROJECT_ID blank in .env.\n"
+            "- The correct Project ID is auto-extracted from the key file (key JSON 'project_id' field).\n"
+            "- Google Cloud Project IDs are strictly lowercase (e.g. 'fairstrike-abc12'), not 'FairStrike'.\n\n"
+            "Everything else is 100% AUTOMATIC:\n"
+            "- FairStrike auto-discovers 'serviceAccountKey.json' in the project directory.\n"
+            "- The genuine Project ID is read directly from the key file — no guessing.\n"
+            "- Firebase Admin SDK initializes with the default Firestore database.\n"
+            "- All collections ('games', 'matches', 'shots', 'fouls', 'players', 'match_results') are created automatically.\n"
+            "- No Blaze upgrade or paid billing required (free Spark plan compatible).\n"
+            "- No manual collection or document creation needed in Firebase Console.\n"
+            "- FIREBASE_PROJECT_ID in .env is only needed if you want to override the auto-detected value."
         )

@@ -8,7 +8,11 @@ __pycache__/
 .env
 *.json.key
 serviceAccountKey*.json
+*serviceAccountKey*.json
+*service-account*.json
 firebase-credentials*.json
+*credentials*.json
+*.private_key.json
 
 data/games/*
 !data/games/.gitkeep

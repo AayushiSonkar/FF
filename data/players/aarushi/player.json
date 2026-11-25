@@ -7,14 +7,19 @@
   "email": "aarushi@fairstrike.local",
   "avatar": "🚀",
   "bio": "",
-  "matches_played": 3,
+  "matches_played": 8,
   "matches_won": 0,
-  "total_shots": 2,
-  "total_fouls": 3,
+  "total_shots": 17,
+  "total_fouls": 8,
   "total_points": 0,
   "match_ids": [
     "game_085",
     "game_087",
-    "game_096"
+    "game_096",
+    "game_108",
+    "game_109",
+    "game_110",
+    "game_111",
+    "game_112"
   ]
 }

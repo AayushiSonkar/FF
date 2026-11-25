@@ -5,7 +5,11 @@ from typing import List, Optional
 
 import numpy as np
 
-from src.board.board_calibration import pocket_centers, pocket_radius
+from src.board.board_calibration import (
+    pocket_centers,
+    pocket_radius,
+    evaluate_striker_baseline,
+)
 from src.objects.detection_common import (
     KIND_STRIKER,
     Detection,
@@ -76,7 +80,7 @@ def detect_striker(
     for cand in find_circle_candidates(board_bgr, params.min_radius, params.max_radius):
         if cand.edge_support < params.min_edge_support:
             continue
-        if not is_inside_board(cand.center, cand.radius, size):
+        if not is_inside_board(cand.center, cand.radius, size, margin=20.0):
             continue
         if is_near_any(cand.center, pockets, pocket_limit):
             continue
@@ -86,7 +90,7 @@ def detect_striker(
         if contrast < params.min_contrast:
             continue
         # Printed center rosette inner circle has lower contrast than an actual striker piece
-        if distance(cand.center, board_center) <= size * 0.05 and contrast < 22.0:
+        if distance(cand.center, board_center) <= size * 0.11 and contrast < 22.0:
             continue
         color_stats = circle_color_stats(board_bgr, cand.center, cand.radius)
         if color_reference is not None:
@@ -94,7 +98,33 @@ def detect_striker(
                 continue
         elif color_stats.red_fraction >= 0.5:
             continue  # legacy fallback when no striker colour was sampled
-        confidence = 0.6 * cand.edge_support + 0.4 * radius_score(cand.radius, params.expected_radius)
+        # Baseline proximity bonus: a striker on a baseline ROI is far more likely to
+        # be the actual playing striker than a printed board decoration at the same location.
+        # Use the diagnostic confidence (0.65–1.0 when inside ROI, 0.0 outside) as a
+        # graded bonus, so a striker centred on the bottom baseline beats a printed circle
+        # that sits near the edge of the top baseline ROI.
+        diag = evaluate_striker_baseline(cand.center, size)
+        # Check if candidate coincides with the 4 printed baseline corner circles
+        # (which are permanent board artwork and should not get the piece placement bonus)
+        corner_circles = [
+            (0.175 * size, 0.165 * size),
+            (0.825 * size, 0.165 * size),
+            (0.175 * size, 0.835 * size),
+            (0.825 * size, 0.835 * size),
+        ]
+        is_printed_corner_circle = any(distance(cand.center, pt) < 22.0 for pt in corner_circles)
+
+        # diag.confidence is 0.65–1.0 when inside a baseline ROI, else 0.0
+        # Reduce bonus for printed corner circles when no color reference is given
+        if is_printed_corner_circle and color_reference is None:
+            baseline_bonus = 0.05 * diag.confidence
+        else:
+            baseline_bonus = 0.30 * diag.confidence   # max +0.30 for a player's striker on baseline
+        confidence = (
+            0.45 * cand.edge_support
+            + 0.25 * radius_score(cand.radius, params.expected_radius)
+            + baseline_bonus
+        )
         if previous_center is not None and distance(cand.center, previous_center) <= params.temporal_distance:
             confidence += params.temporal_bonus
         confidence = min(1.0, confidence)

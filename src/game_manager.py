@@ -56,11 +56,25 @@ class GameRecord:
     def add_shot(self, shot: Dict) -> None:
         if self.is_completed:
             return  # Closed match cannot record new shots
+        shot_id = shot.get("shot_id") or (f"shot_{shot.get('shot_number', 0):03d}" if shot.get("shot_number") else "")
+        if shot_id:
+            for i, existing in enumerate(self.shots):
+                if existing.get("shot_id") == shot_id or (
+                    shot.get("shot_number") and existing.get("shot_number") == shot.get("shot_number")
+                ):
+                    self.shots[i] = shot  # Update in place without duplicate records
+                    return
         self.shots.append(shot)
 
     def add_foul(self, foul: Dict) -> None:
         if self.is_completed:
             return  # Closed match cannot record new fouls
+        foul_key = (foul.get("shot_number"), foul.get("rule_id"), foul.get("player"))
+        if any(foul_key):
+            for i, existing in enumerate(self.fouls):
+                if (existing.get("shot_number"), existing.get("rule_id"), existing.get("player")) == foul_key:
+                    self.fouls[i] = foul  # Update in place without duplicate records
+                    return
         self.fouls.append(foul)
 
     def finish(self, status: str = STATUS_FINISHED) -> None:
@@ -239,14 +253,12 @@ def finalize_and_close_match(
                 pass
         return True, "Match ended with 0 recorded shots. Marked as incomplete. Player statistics were not modified."
 
-    if game.score_player1 > game.score_player2:
-        winner_id, winner_name = game.player1_id, game.player1_name
+    winner_id, winner_name = determine_winner(game)
+    if winner_id == game.player1_id:
         p1_won, p2_won = True, False
-    elif game.score_player2 > game.score_player1:
-        winner_id, winner_name = game.player2_id, game.player2_name
+    elif winner_id == game.player2_id:
         p1_won, p2_won = False, True
     else:
-        winner_id, winner_name = "tie", "Draw / Tie"
         p1_won, p2_won = False, False
 
     game.finish_with_winner(winner_id, winner_name, status=STATUS_FINISHED)
@@ -276,4 +288,43 @@ def finalize_and_close_match(
 
     result_text = f"Winner: {winner_name}" if winner_id != "tie" else "Draw / Tie"
     return True, f"Match finalized successfully! {result_text} (Final Score: {game.score_player1} - {game.score_player2})"
+
+
+def determine_winner(game: GameRecord) -> Tuple[str, str]:
+    """Pure function: returns (winner_id, winner_name) based on score comparison."""
+    if game.score_player1 > game.score_player2:
+        return game.player1_id, game.player1_name
+    elif game.score_player2 > game.score_player1:
+        return game.player2_id, game.player2_name
+    return "tie", "Draw / Tie"
+
+
+def get_match_summary(game: GameRecord) -> Dict[str, Any]:
+    """Extract structured match summary metrics."""
+    winner_id, winner_name = determine_winner(game)
+    p1_shots = sum(1 for s in game.shots if s.get("player") in ("player1", game.player1_name) or s.get("player_id") == game.player1_id)
+    p2_shots = sum(1 for s in game.shots if s.get("player") in ("player2", game.player2_name) or s.get("player_id") == game.player2_id)
+    p1_fouls = sum(1 for f in game.fouls if f.get("player") in ("player1", game.player1_name) or f.get("player_id") == game.player1_id)
+    p2_fouls = sum(1 for f in game.fouls if f.get("player") in ("player2", game.player2_name) or f.get("player_id") == game.player2_id)
+    return {
+        "game_id": game.game_id,
+        "status": game.status,
+        "winner_id": winner_id,
+        "winner_name": winner_name,
+        "player1_id": game.player1_id,
+        "player1_name": game.player1_name,
+        "player2_id": game.player2_id,
+        "player2_name": game.player2_name,
+        "score_player1": game.score_player1,
+        "score_player2": game.score_player2,
+        "total_shots": len(game.shots),
+        "total_fouls": len(game.fouls),
+        "player1_shots": p1_shots,
+        "player2_shots": p2_shots,
+        "player1_fouls": p1_fouls,
+        "player2_fouls": p2_fouls,
+        "created_at": game.created_at,
+        "finished_at": game.finished_at,
+        "duration_seconds": game.match_duration_seconds,
+    }
 

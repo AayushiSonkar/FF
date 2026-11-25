@@ -34,9 +34,9 @@ import numpy as np  # noqa: E402
 import streamlit as st  # noqa: E402
 
 from src import config  # noqa: E402
-from src.board.board_calibration import BOARD_VIEW_SIZE, compute_calibration  # noqa: E402
+from src.board.board_calibration import BOARD_VIEW_SIZE, compute_calibration, evaluate_striker_baseline  # noqa: E402
 from src.board.board_capture import board_calibrated_path, save_board_frame, save_image  # noqa: E402
-from src.board.board_detection import detect_board  # noqa: E402
+from src.board.board_detection import detect_board, draw_board_detection_debug  # noqa: E402
 from src.board.board_selection import (  # noqa: E402
     draw_corners_preview,
     save_corners,
@@ -1018,6 +1018,7 @@ def _reset_calibration_points() -> None:
 def _calibration_auto_detect(frame: np.ndarray) -> None:
     if st.button("Auto-Detect Corners (Hough Line Transform)", use_container_width=True):
         result = detect_board(frame)
+        st.session_state.board_detect_debug = draw_board_detection_debug(frame, result)
         if result.found:
             st.session_state.calib_points = [[float(x), float(y)] for x, y in result.corners]
             st.session_state.calib_last_click = None
@@ -1180,6 +1181,7 @@ def page_calibration() -> None:
         if st.button("⚡ Auto Detect Board & Calibrate", key="btn_auto_detect_calibrate", type="primary", use_container_width=True):
             with st.spinner("Auto-detecting board corners..."):
                 result = detect_board(frame)
+                st.session_state.board_detect_debug = draw_board_detection_debug(frame, result)
             if result.found:
                 st.session_state.calib_points = [[float(x), float(y)] for x, y in result.corners]
                 st.session_state.calib_last_click = None
@@ -1192,6 +1194,11 @@ def page_calibration() -> None:
                     "**Manual fix:** Scroll down and click the 4 board corners on the image below."
                 )
                 st.session_state.calib_message = result.message
+
+        if st.session_state.get("board_detect_debug") is not None:
+            with st.expander("🔬 Board Detection Debug Visualization (Candidates, Corners & Bounding Box)", expanded=True):
+                st.image(st.session_state.board_detect_debug, channels="BGR", use_container_width=True,
+                         caption="OpenCV Board Detection Debug View: Cyan=Candidate Quads, Green=Selected Board Quad, Circles=Corners, Grey=Bounding Box")
 
         # Readiness checklist
         st.subheader("Setup Readiness")
@@ -1329,8 +1336,18 @@ def _show_status(result) -> str:
     counts = {}
     for coin in result.coins:
         counts[coin.kind] = counts.get(coin.kind, 0) + 1
-    striker_text = f"Found ({result.striker.center[0]:.0f}, {result.striker.center[1]:.0f})" if result.striker else "Not Detected"
-    return f"**Umpire State:** `{state_str}` | **Striker:** {striker_text} | **Coins:** {counts or 'None'} | **FSM:** `{result.state}`\n\n📢 *{msg_str}*"
+    if result.striker:
+        sx, sy = result.striker.center
+        baseline_side = getattr(result, "striker_baseline_side", "unknown")
+        baseline_icon = {"player1": "🔴 BOTTOM/P1", "player2": "⚪ TOP/P2", "unknown": "❓ UNKNOWN"}.get(baseline_side, "❓ UNKNOWN")
+        striker_text = f"({sx:.0f}, {sy:.0f}) → {baseline_icon}"
+    else:
+        striker_text = "❌ Not Detected"
+    fsm = getattr(result, "state", "READY")
+    return (
+        f"**Umpire:** `{state_str}` | **Striker:** {striker_text} | "
+        f"**Coins:** `{counts or 'None'}` | **FSM:** `{fsm}`\n\n📢 *{msg_str}*"
+    )
 
 
 def _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder, ledger_holder, result=None):
@@ -1338,14 +1355,17 @@ def _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder,
         return
     last_res = result or st.session_state.get("last_result")
 
-    # Priority: shot's locked baseline_side > current-frame striker detection > FSM internal state
-    # This prevents stale per-frame detections from overwriting the authoritative shot record.
+    # Priority: shot's locked baseline_side > current-frame striker detection
+    # If no striker is detected in the current frame and no shot just completed,
+    # baseline status MUST be strictly unknown (no stale retention from previous frames).
     if last_res and last_res.shot is not None and last_res.shot.baseline_side != "unknown":
         live_side = last_res.shot.baseline_side          # authoritative: locked when shot started
+    elif last_res and getattr(last_res, "striker", None) is not None:
+        live_side = getattr(last_res, "striker_baseline_side", "unknown")
+        if live_side == "unknown":
+            live_side = evaluate_striker_baseline(last_res.striker.center, 600).classification
     else:
-        live_side = getattr(last_res, "striker_baseline_side", "unknown") if last_res else "unknown"
-        if live_side == "unknown" and pipeline is not None:
-            live_side = getattr(pipeline.shot_detector, "_ready_baseline_side", "unknown")
+        live_side = "unknown"
 
     side_label = {
         "player1": f"🔴 {game.player1_name} Side (Bottom Baseline)",
@@ -1353,20 +1373,27 @@ def _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder,
         "unknown": "❓ Unknown — Striker not on a valid baseline",
     }.get(live_side, "❓ Unknown")
 
-    # Shot owner: derived from baseline (most reliable) or last completed shot record
+    # Shot owner: derived from locked completed shot record, or from actively positioned striker
     if last_res and last_res.shot is not None and last_res.shot.baseline_side != "unknown":
         identified_owner = game.player1_name if last_res.shot.baseline_side == "player1" else game.player2_name
+    elif last_res and getattr(last_res, "striker", None) is not None and live_side in ("player1", "player2"):
+        identified_owner = game.player1_name if live_side == "player1" else game.player2_name
     else:
-        identified_owner = {
-            "player1": game.player1_name,
-            "player2": game.player2_name,
-            "unknown": "Waiting for placement…",
-        }.get(live_side, "Waiting…")
+        identified_owner = "Waiting for placement…"
 
     striker_pos_str = "Not detected"
     if last_res and last_res.striker:
         sx, sy = last_res.striker.center
         striker_pos_str = f"({int(sx)}, {int(sy)})"
+
+    # Baseline diagnostics
+    diag = getattr(last_res, "baseline_diagnostic", None) if last_res else None
+    if diag is None and last_res and last_res.striker:
+        diag = evaluate_striker_baseline(
+            last_res.striker.center,
+            600,
+            getattr(last_res.striker, "confidence", 1.0),
+        )
 
     # Active turn: always read from game.current_turn (authoritative saved state)
     active_turn = game.current_turn
@@ -1380,6 +1407,28 @@ def _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder,
         m_col4.metric("Active Turn (Authoritative)", game.player1_name if active_turn == "player1" else game.player2_name)
         if live_side == "unknown":
             st.warning("⚠️ Striker baseline not detected. Place striker in baseline (bottom=P1, top=P2) before shooting.")
+
+        frame_idx_val = getattr(last_res, "frame_index", None)
+        frame_idx_str = f"Frame #{frame_idx_val}" if frame_idx_val is not None else "N/A"
+        with st.expander(f"🔍 Striker Baseline Diagnostics — {frame_idx_str} (Real-Time Geometry)", expanded=(live_side == "unknown")):
+            if last_res and getattr(last_res, "striker", None) is not None and diag is not None and diag.striker_center is not None:
+                d_c1, d_c2, d_c3, d_c4 = st.columns(4)
+                d_c1.metric("Board Dimensions", f"{diag.board_size[0]} × {diag.board_size[1]} px")
+                d_c2.metric("Striker Centre", f"({diag.striker_center[0]:.1f}, {diag.striker_center[1]:.1f})")
+                d_c3.metric("Baseline Confidence", f"{int(diag.confidence * 100)}%")
+                d_c4.metric("Frame ID", frame_idx_str)
+
+                d_r1, d_r2 = st.columns(2)
+                t_roi = diag.top_baseline_roi
+                b_roi = diag.bottom_baseline_roi
+                d_r1.markdown(f"**Top Baseline ROI (P2):** X: `[{t_roi['x'][0]:.0f}, {t_roi['x'][1]:.0f}]`, Y: `[{t_roi['y'][0]:.0f}, {t_roi['y'][1]:.0f}]`")
+                d_r1.markdown(f"**Dist to Top Baseline:** `{diag.dist_to_top_px:.1f} px` {'*(Inside)*' if diag.dist_to_top_px == 0.0 else ''}")
+                d_r2.markdown(f"**Bottom Baseline ROI (P1):** X: `[{b_roi['x'][0]:.0f}, {b_roi['x'][1]:.0f}]`, Y: `[{b_roi['y'][0]:.0f}, {b_roi['y'][1]:.0f}]`")
+                d_r2.markdown(f"**Dist to Bottom Baseline:** `{diag.dist_to_bottom_px:.1f} px` {'*(Inside)*' if diag.dist_to_bottom_px == 0.0 else ''}")
+
+                st.caption(f"**Classification:** `{diag.classification.upper()}` — {diag.message} | Synchronized with {frame_idx_str}")
+            else:
+                st.info(f"Striker not detected on board. Board dimensions: 600 × 600 px. Baseline classification: UNKNOWN. ({frame_idx_str})")
 
     with scoreboard_holder.container():
         p1_active = (game.current_turn == "player1")
@@ -1442,7 +1491,282 @@ def _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder,
             st.caption("No shot has been analyzed in this session yet. Take a shot on the board or press 'Analyze Current Frame'.")
 
 
-def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_holder, status_holder, turn_holder=None, scoreboard_holder=None, ledger_holder=None) -> None:
+def _render_diagnostics_panel(result, game, pipeline, holder) -> None:
+    """Real-time 14-stage pipeline diagnostics panel.
+
+    Each stage clearly shows PASS / FAIL / WAITING / NEEDS_REVIEW with a reason.
+    """
+    if holder is None:
+        return
+    import time as _time
+
+    with holder.container():
+        st.markdown("#### 🔬 Live Detection Pipeline Diagnostics")
+        st.caption("Every stage of the pipeline — updates on each frame.")
+
+        if result is None:
+            st.info("No frame processed yet. Click '▶ Start Live' or '🔍 Analyze Frame'.")
+            return
+
+        # Helper: status badge text
+        def badge(status: str) -> str:
+            return {"PASS": "✅ PASS", "FAIL": "❌ FAIL", "WAITING": "⏳ WAITING",
+                    "NEEDS_REVIEW": "⚠️ REVIEW"}.get(status, status)
+
+        # Gather values
+        board_ok = getattr(result, "board_valid", True)
+        board_msg = getattr(result, "board_validation_message", "OK")
+        striker = result.striker
+        diag = getattr(result, "baseline_diagnostic", None)
+        if diag is None and striker:
+            diag = evaluate_striker_baseline(striker.center, 600, getattr(striker, "confidence", 1.0))
+        if diag and diag.striker_center and striker:
+            baseline_side = diag.classification
+        else:
+            baseline_side = "unknown"
+        fsm = getattr(result, "state", "READY")
+        shot = result.shot
+        verdict = result.verdict
+        coins = result.coins
+        tracks = result.tracks
+        live_state = getattr(getattr(result, "live_state", None), "value", "WAITING_FOR_SHOT")
+
+        coin_counts = {}
+        for c in coins:
+            coin_counts[c.kind] = coin_counts.get(c.kind, 0) + 1
+
+        # Build rows
+        rows = []
+
+        # 1. Frame timestamp (synchronized from authoritative frame result)
+        frame_time = st.session_state.get("latest_frame_time") or getattr(result, "frame_timestamp", "N/A")
+        frame_idx = getattr(result, "frame_index", "?")
+        rows.append(("1. Frame Timestamp", badge("PASS"), f"{frame_time} · Frame #{frame_idx}", f"Synchronized frame_index={frame_idx}"))
+
+        # 2. Board detection
+        if board_ok:
+            rows.append(("2. Board Detection", badge("PASS"), "Board view valid", board_msg))
+        else:
+            rows.append(("2. Board Detection", badge("FAIL"), "Board NOT detected — pipeline halted", board_msg))
+
+        if not board_ok:
+            # Gated: downstream stages cannot proceed when board detection fails
+            rows.append(("3. Baseline Regions", badge("WAITING"), "Pipeline halted", "Awaiting valid board view"))
+            rows.append(("4. Striker Detection", badge("WAITING"), "Pipeline halted", "Awaiting valid board view"))
+            rows.append(("5. Striker Coordinates", badge("WAITING"), "Pipeline halted", "Awaiting valid board view"))
+            rows.append(("6. Baseline Classification", badge("WAITING"), "Pipeline halted", "Awaiting valid board view"))
+            rows.append(("7. Shot Detection (FSM)", badge("WAITING"), "Gated — FSM idle", "Tracking disabled without board"))
+            rows.append(("8. Shot Owner", badge("WAITING"), "Pipeline halted", "Awaiting valid board view"))
+            rows.append(("9. Shot Completion", badge("WAITING"), "Pipeline halted", "Awaiting valid board view"))
+            rows.append(("10. Pocket Detection", badge("WAITING"), "Pipeline halted", "Awaiting valid board view"))
+            rows.append(("11. Foul Detection", badge("WAITING"), "Pipeline halted", "Awaiting valid board view"))
+        else:
+            # 3. Baseline region status
+            if diag and diag.striker_center:
+                t_roi = diag.top_baseline_roi
+                b_roi = diag.bottom_baseline_roi
+                roi_detail = (f"P2 top y=[{t_roi['y'][0]:.0f},{t_roi['y'][1]:.0f}]  "
+                              f"P1 bot y=[{b_roi['y'][0]:.0f},{b_roi['y'][1]:.0f}]  "
+                              f"x=[{t_roi['x'][0]:.0f},{t_roi['x'][1]:.0f}]")
+                rows.append(("3. Baseline Regions", badge("PASS"), "ROIs computed on 600×600 board", roi_detail))
+            else:
+                rows.append(("3. Baseline Regions", badge("PASS"), "ROIs computed (striker absent)", ""))
+
+            # 4. Striker detection
+            if striker:
+                sx, sy = striker.center
+                rows.append(("4. Striker Detection", badge("PASS"),
+                              f"Detected at ({sx:.1f}, {sy:.1f}) conf={striker.confidence:.2f}",
+                              f"radius={striker.radius:.1f}px"))
+            else:
+                rows.append(("4. Striker Detection", badge("WAITING"),
+                              "Striker not found — place striker on baseline",
+                              "Check striker colour calibration if persists"))
+
+            # 5. Striker coordinates
+            if striker:
+                sx, sy = striker.center
+                rows.append(("5. Striker Coordinates", badge("PASS"),
+                              f"Board-view: ({sx:.1f}, {sy:.1f})",
+                              "Coordinate space: warped 600×600 board (not raw camera)"))
+            else:
+                rows.append(("5. Striker Coordinates", badge("WAITING"), "N/A — striker not detected", ""))
+
+            # 6. Baseline classification
+            bl_map = {"player1": "BOTTOM → Player 1", "player2": "TOP → Player 2", "unknown": "UNKNOWN"}
+            if not striker:
+                rows.append(("6. Baseline Classification", badge("WAITING"),
+                              "UNKNOWN — striker not detected in current frame",
+                              "Place striker on baseline before shooting"))
+            elif baseline_side in ("player1", "player2") and diag and diag.confidence > 0.0:
+                conf_pct = f"{int(diag.confidence * 100)}%"
+                msg_detail = diag.message if diag else ""
+                rows.append(("6. Baseline Classification", badge("PASS"),
+                              bl_map[baseline_side] + f" ({conf_pct} conf)", msg_detail))
+            else:
+                dist_detail = ""
+                if diag:
+                    dist_detail = (f"d_top={diag.dist_to_top_px:.1f}px  "
+                                   f"d_bot={diag.dist_to_bottom_px:.1f}px  "
+                                   f"→ {diag.message}")
+                rows.append(("6. Baseline Classification", badge("FAIL"),
+                              "UNKNOWN — striker outside both baseline ROIs", dist_detail))
+
+            # 7. Shot detection state
+            fsm_map = {
+                "READY": "READY — waiting for striker to move",
+                "STRIKER_MOVING": "STRIKER MOVING — shot in progress",
+                "OBJECTS_MOVING": "OBJECTS MOVING — tracking pieces",
+            }
+            fsm_status = "PASS" if fsm in ("STRIKER_MOVING", "OBJECTS_MOVING") else "WAITING"
+            rows.append(("7. Shot Detection (FSM)", badge(fsm_status), fsm_map.get(fsm, fsm),
+                         f"Umpire state: {live_state}"))
+
+            # 8. Shot owner
+            last_recorded_shot = game.shots[-1] if (game and game.shots) else None
+            if shot and shot.baseline_side in ("player1", "player2"):
+                owner_name = (game.player1_name if shot.baseline_side == "player1" else game.player2_name)
+                rows.append(("8. Shot Owner", badge("PASS"), owner_name,
+                              f"Locked from shot #{shot.shot_number} (baseline_side={shot.baseline_side})"))
+            elif fsm in ("STRIKER_MOVING", "OBJECTS_MOVING"):
+                locked_owner = getattr(getattr(pipeline, "shot_detector", None), "_shot_baseline_side", baseline_side)
+                if locked_owner in ("player1", "player2"):
+                    owner_name = (game.player1_name if locked_owner == "player1" else game.player2_name)
+                    rows.append(("8. Shot Owner", badge("PASS"), f"{owner_name} (shot in progress)",
+                                  f"Locked from {locked_owner} baseline"))
+                else:
+                    active_name = game.player1_name if game.current_turn == "player1" else game.player2_name
+                    rows.append(("8. Shot Owner", badge("PASS"), f"{active_name} (shot in progress)",
+                                  f"Active turn: {game.current_turn}"))
+            elif striker and baseline_side in ("player1", "player2"):
+                owner_name = (game.player1_name if baseline_side == "player1" else game.player2_name)
+                rows.append(("8. Shot Owner", badge("WAITING"), f"{owner_name} (pre-shot placement)",
+                              "Will be locked when shot starts"))
+            else:
+                active_name = game.player1_name if game.current_turn == "player1" else game.player2_name
+                rows.append(("8. Shot Owner", badge("WAITING"), "Awaiting striker placement",
+                              f"Active turn: {active_name}"))
+
+            # 9. Shot completion
+            if shot:
+                rows.append(("9. Shot Completion", badge("PASS"),
+                              f"Shot #{shot.shot_number} — {shot.status.upper()}",
+                              f"Duration: {shot.duration_frames} frames  "
+                              f"Speed: {shot.max_striker_speed:.1f}px/f"))
+            elif last_recorded_shot:
+                s_num = last_recorded_shot.get("shot_number", len(game.shots))
+                s_stat = str(last_recorded_shot.get("status", "complete")).upper()
+                s_dur = last_recorded_shot.get("duration_frames", 0)
+                s_spd = last_recorded_shot.get("max_striker_speed", 0.0)
+                rows.append(("9. Shot Completion", badge("PASS"),
+                              f"Shot #{s_num} — {s_stat}",
+                              f"Duration: {s_dur} frames  Speed: {s_spd:.1f}px/f (last completed)"))
+            else:
+                rows.append(("9. Shot Completion", badge("WAITING"), "No completed shot yet", ""))
+
+            # 10. Pocket detection
+            if shot and shot.pocketed_coins:
+                rows.append(("10. Pocket Detection", badge("PASS"),
+                              f"Pocketed: {', '.join(shot.pocketed_coins)}",
+                              f"{len(shot.pocketed_coins)} coin(s) pocketed this shot"))
+            elif shot:
+                rows.append(("10. Pocket Detection", badge("PASS"), "No coin pocketed", ""))
+            elif last_recorded_shot:
+                p_coins = last_recorded_shot.get("pocketed_coins", [])
+                if p_coins:
+                    rows.append(("10. Pocket Detection", badge("PASS"),
+                                  f"Pocketed: {', '.join(p_coins)}",
+                                  f"Shot #{last_recorded_shot.get('shot_number')}: {len(p_coins)} coin(s)"))
+                else:
+                    rows.append(("10. Pocket Detection", badge("PASS"), "No coin pocketed",
+                                  f"Shot #{last_recorded_shot.get('shot_number')}"))
+            else:
+                rows.append(("10. Pocket Detection", badge("WAITING"), "Awaiting shot completion", ""))
+
+            # 11. Foul detection
+            if verdict:
+                if verdict.is_foul:
+                    rule = verdict.violations[0].rule_id if verdict.violations else "?"
+                    msg = verdict.violations[0].message if verdict.violations else ""
+                    rows.append(("11. Foul Detection", badge("FAIL"),
+                                  f"FOUL — {rule}: {verdict.result}", msg))
+                elif verdict.is_needs_review:
+                    msg = verdict.needs_review_items[0].message if verdict.needs_review_items else ""
+                    rows.append(("11. Foul Detection", badge("NEEDS_REVIEW"),
+                                  "NEEDS UMPIRE REVIEW", msg))
+                else:
+                    rows.append(("11. Foul Detection", badge("PASS"), "No foul — VALID shot", ""))
+            elif last_recorded_shot:
+                res_str = last_recorded_shot.get("result", "VALID")
+                if "FOUL" in res_str:
+                    rows.append(("11. Foul Detection", badge("FAIL"),
+                                  f"FOUL — {last_recorded_shot.get('rule_id', 'Foul')}",
+                                  last_recorded_shot.get("foul_reason", "")))
+                elif "NEEDS_REVIEW" in res_str:
+                    rows.append(("11. Foul Detection", badge("NEEDS_REVIEW"),
+                                  "NEEDS UMPIRE REVIEW",
+                                  last_recorded_shot.get("foul_reason", "")))
+                else:
+                    rows.append(("11. Foul Detection", badge("PASS"),
+                                  "No foul — VALID shot",
+                                  f"Shot #{last_recorded_shot.get('shot_number')}"))
+            else:
+                rows.append(("11. Foul Detection", badge("WAITING"), "Awaiting shot completion", ""))
+
+        # 12. Score update status
+        if game:
+            sc1, sc2 = game.score_player1, game.score_player2
+            shots_p1 = sum(1 for s in game.shots if s.get("player") in ("player1", game.player1_name))
+            shots_p2 = sum(1 for s in game.shots if s.get("player") in ("player2", game.player2_name))
+            fouls_p1 = sum(1 for f in game.fouls if f.get("player") in ("player1", game.player1_name))
+            fouls_p2 = sum(1 for f in game.fouls if f.get("player") in ("player2", game.player2_name))
+            rows.append(("12. Score / Stats", badge("PASS"),
+                          f"P1 {game.player1_name}: {sc1}pts {shots_p1}sh {fouls_p1}foul | "
+                          f"P2 {game.player2_name}: {sc2}pts {shots_p2}sh {fouls_p2}foul",
+                          f"Total shots: {len(game.shots)}  Fouls: {len(game.fouls)}"))
+        else:
+            rows.append(("12. Score / Stats", badge("FAIL"), "No active game", ""))
+
+        # 13. Active player
+        if game:
+            actor = game.player1_name if game.current_turn == "player1" else game.player2_name
+            rows.append(("13. Active Player (Turn)", badge("PASS"),
+                          f"{actor} ({game.current_turn.upper()})", ""))
+        else:
+            rows.append(("13. Active Player (Turn)", badge("FAIL"), "No game", ""))
+
+        # 14. Firebase save status
+        event_log = getattr(pipeline, "event_log", [])
+        last_save = next(
+            (e for e in reversed(event_log) if e.get("event_type") in ("SHOT_DETECTED", "FOUL_DECLARED")),
+            None,
+        )
+        fs = getattr(pipeline, "firestore", None)
+        if fs is not None and getattr(fs, "is_connected", False):
+            fb_status = "Connected"
+            fb_badge = badge("PASS")
+        elif fs is not None:
+            fb_status = "Not connected (offline mode)"
+            fb_badge = badge("NEEDS_REVIEW")
+        else:
+            fb_status = "Disabled (no Firestore configured)"
+            fb_badge = badge("WAITING")
+        last_save_msg = f"Last event: {last_save['event_type']} shot#{last_save.get('details', {}).get('shot_number', '?')}" if last_save else "No events yet"
+        rows.append(("14. Firebase Save", fb_badge, fb_status, last_save_msg))
+
+        # Render as a styled table
+        import pandas as _pd
+        df = _pd.DataFrame(rows, columns=["Pipeline Stage", "Status", "Value", "Detail"])
+        st.dataframe(df, use_container_width=True, hide_index=True,
+                     column_config={
+                         "Pipeline Stage": st.column_config.TextColumn(width="medium"),
+                         "Status": st.column_config.TextColumn(width="small"),
+                         "Value": st.column_config.TextColumn(width="large"),
+                         "Detail": st.column_config.TextColumn(width="large"),
+                     })
+
+
+def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_holder, status_holder, turn_holder=None, scoreboard_holder=None, ledger_holder=None, diag_holder=None) -> None:
     import time
     manager = build_manager()
     if manager is None:
@@ -1457,7 +1781,7 @@ def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_
         status_holder.success(f"Live detection running on camera {manager.source} ({manager.backend_name}). Press 'Stop Camera' to pause.")
         
         if turn_holder and scoreboard_holder and ledger_holder:
-            _render_live_scoreboard_view(pipeline.game, pipeline, turn_holder, scoreboard_holder, ledger_holder)
+            _render_live_scoreboard_view(pipeline.game, pipeline, turn_holder, scoreboard_holder, ledger_holder, st.session_state.get("last_result"))
 
         _released = False
         for _ in range(max_frames):
@@ -1472,14 +1796,18 @@ def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_
             st.session_state.latest_frame_idx = getattr(st.session_state, "latest_frame_idx", 0) + 1
             st.session_state.latest_frame_time = time.strftime("%H:%M:%S")
             result = pipeline.process_frame(frame)
+            # Always persist latest frame result so diagnostics and scoreboard never show stale data
+            st.session_state.last_result = result
             image_holder.image(result.annotated, channels="BGR", width=580)
             info_holder.markdown(_show_status(result))
 
             if turn_holder and scoreboard_holder and ledger_holder:
                 _render_live_scoreboard_view(pipeline.game, pipeline, turn_holder, scoreboard_holder, ledger_holder, result)
 
+            if diag_holder is not None:
+                _render_diagnostics_panel(result, pipeline.game, pipeline, diag_holder)
+
             if result.shot is not None:
-                st.session_state.last_result = result
                 shot_owner = getattr(result.shot, "baseline_side", "unknown")
                 owner_name = (
                     pipeline.game.player1_name if shot_owner == "player1"
@@ -1684,6 +2012,15 @@ def page_live_detection() -> None:
     scoreboard_holder = st.empty()
     ledger_holder = st.empty()
 
+    # Live Diagnostics Panel placeholder — always visible below scoreboard
+    with st.expander("🔬 Live Detection Pipeline Diagnostics", expanded=False):
+        diag_holder = st.empty()
+
+    # ALWAYS initialize target_frame so the elif below never raises UnboundLocalError
+    # regardless of whether the "Analyze Frame" button was clicked this Streamlit run.
+    target_frame: object = None
+    source_desc: str = ""
+
     if single_clicked:
         fresh = None
         mgr = build_manager()
@@ -1723,14 +2060,16 @@ def page_live_detection() -> None:
             info_holder.markdown(_show_status(result))
             status_holder.success(f"Analysis complete on {source_desc}.")
             _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder, ledger_holder, result)
+            _render_diagnostics_panel(result, game, pipeline, diag_holder)
         else:
             status_holder.warning("No frame available to analyze. Please connect camera or upload a frame on the Camera / Board page.")
 
     if st.session_state.live_active:
-        _run_live(pipeline, max_frames, image_holder, info_holder, status_holder, turn_holder, scoreboard_holder, ledger_holder)
-    else:
-        # Render static view when not streaming
-        _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder, ledger_holder)
+        _run_live(pipeline, max_frames, image_holder, info_holder, status_holder, turn_holder, scoreboard_holder, ledger_holder, diag_holder)
+    elif target_frame is None:
+        # Render static view when not streaming and no manual frame was analyzed this turn
+        _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder, ledger_holder, st.session_state.get("last_result"))
+        _render_diagnostics_panel(st.session_state.get("last_result"), game, pipeline, diag_holder)
 
     # =========================================================================
     # 3. MANUAL UMPIRE CONTROLS
@@ -2018,6 +2357,7 @@ def _firebase_controls(record) -> None:
 
     f_col1, f_col2, f_col3 = st.columns(3)
     if f_col1.button("Connect to Firebase", use_container_width=True):
+        config.reload_config()
         firestore.connect()
         st.info(firestore.status_message)
     if f_col2.button("Upload Match to Firestore", use_container_width=True):
@@ -2218,6 +2558,7 @@ def page_settings_about() -> None:
 
         btn_col1, btn_col2 = st.columns(2)
         if btn_col1.button("Test Firebase Connection", key="tab_fb_test", use_container_width=True):
+            config.reload_config()
             fs.connect()
             st.info(fs.status_message)
         if btn_col2.button("Batch Upload All Matches to Firestore", key="tab_fb_upload_all", use_container_width=True):
@@ -2720,6 +3061,15 @@ def page_firebase_status() -> None:
 
     st.write(f"**Diagnostic Details:** {fs.status_message}")
 
+    if not config.firebase_credentials_exist():
+        st.info(
+            "📌 **Single Action Required to Connect Cloud Firestore:**\n\n"
+            "1. Download `serviceAccountKey.json` from [Firebase Console](https://console.firebase.google.com/) "
+            "(Project Settings ➜ Service accounts ➜ Generate new private key).\n"
+            "2. Place the file inside `D:\\FairStrike_Final\\serviceAccountKey.json`.\n"
+            "3. Click **🔄 Auto-Discover & Reconnect** below. Database collections and match ledgers will initialize automatically."
+        )
+
     c1, c2, c3 = st.columns(3)
     c1.metric("Cloud Project ID", config.FIREBASE_PROJECT_ID or "Not set")
     c2.metric("Credentials Found", "Yes" if config.firebase_credentials_exist() else "No")
@@ -2727,14 +3077,23 @@ def page_firebase_status() -> None:
 
     st.divider()
 
-    b1, b2 = st.columns(2)
-    if b1.button("🧪 Test Cloud Read/Write/Delete", type="primary", use_container_width=True):
+    b1, b2, b3 = st.columns(3)
+    if b1.button("🔄 Auto-Discover & Connect", key="btn_fs_reconnect", use_container_width=True):
+        config.reload_config()
+        ok = fs.connect()
+        if ok:
+            st.toast(f"Connected to Firebase project '{config.FIREBASE_PROJECT_ID}'!", icon="✅")
+        else:
+            st.toast(f"{fs.status_message}", icon="⚠️")
+        st.rerun()
+
+    if b2.button("🧪 Test Cloud Read/Write/Delete", type="primary", use_container_width=True):
         if not fs.is_connected:
             fs.connect()
         ok, msg = fs.test_connection()
         (st.success if ok else st.error)(f"Diagnostic Result: {msg}")
 
-    if b2.button("☁️ Batch Upload All Local Matches to Cloud", use_container_width=True):
+    if b3.button("☁️ Batch Upload Matches", use_container_width=True):
         if not fs.is_connected:
             fs.connect()
         if fs.is_connected:

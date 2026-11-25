@@ -8,7 +8,12 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from src import config
-from src.board.board_calibration import BoardCalibration, get_striker_baseline_side
+from src.board.board_calibration import (
+    BaselineDiagnostic,
+    BoardCalibration,
+    evaluate_striker_baseline,
+    get_striker_baseline_side,
+)
 from src.board.board_validator import validate_board_view
 from src.evidence.evidence_manager import draw_detections, save_evidence
 from src.firebase.firestore_manager import FirestoreManager
@@ -52,6 +57,36 @@ class FrameResult:
     board_validation_message: str = ""
     live_state: LiveUmpireState = LiveUmpireState.WAITING_FOR_SHOT
     live_message: str = ""
+    baseline_diagnostic: Optional[BaselineDiagnostic] = None
+    frame_timestamp: str = ""
+
+    @property
+    def striker_detected(self) -> bool:
+        return self.striker is not None
+
+    @property
+    def striker_coordinates(self) -> Optional[Tuple[float, float]]:
+        return self.striker.center if self.striker else None
+
+    @property
+    def striker_confidence(self) -> float:
+        return float(self.striker.confidence) if self.striker else 0.0
+
+    @property
+    def baseline_classification(self) -> str:
+        if self.striker is None:
+            return "unknown"
+        if self.baseline_diagnostic is not None:
+            return self.baseline_diagnostic.classification
+        return self.striker_baseline_side
+
+    @property
+    def baseline_confidence(self) -> float:
+        if self.striker is None:
+            return 0.0
+        if self.baseline_diagnostic is not None:
+            return float(self.baseline_diagnostic.confidence)
+        return 0.0
 
 
 class FairStrikePipeline:
@@ -81,6 +116,11 @@ class FairStrikePipeline:
         self.white_color_reference = white_color_reference
         self.tracker = ObjectTracker()
         self.shot_detector = ShotDetector()
+        existing_shot_count = max([s.get("shot_number", 0) for s in getattr(self.game, "shots", [])], default=0)
+        if existing_shot_count == 0 and getattr(self.game, "shots", None):
+            existing_shot_count = len(self.game.shots)
+        self.shot_detector.shot_count = existing_shot_count
+
         self.rule_engine = RuleEngine()
         self.frame_index = 0
         self._last_striker_center: Optional[Point] = None
@@ -89,6 +129,7 @@ class FairStrikePipeline:
 
         if turn_manager is not None:
             self.turn_manager = turn_manager
+            self.turn_manager.shot_number = max(self.turn_manager.shot_number, existing_shot_count)
         else:
             self.turn_manager = TurnManager(
                 player1_id=getattr(game, "player1_id", "PL-001"),
@@ -99,6 +140,7 @@ class FairStrikePipeline:
                 player1_color=getattr(game, "player1_color", "black"),
                 player2_color=getattr(game, "player2_color", "white"),
             )
+            self.turn_manager.shot_number = max(self.turn_manager.shot_number, existing_shot_count)
 
     def log_event(self, event_type: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
         self.event_log.append({
@@ -146,6 +188,10 @@ class FairStrikePipeline:
         val = validate_board_view(board)
         if not val.valid:
             self._last_striker_center = None
+            # Gating: when board view is invalid, reset tracker and shot detector
+            # so no spurious movement, ghost tracks, or timeout fouls are generated.
+            self.shot_detector.reset()
+            self.tracker.reset()
             annotated = board.copy() if board is not None and board.size > 0 else np.zeros((600, 600, 3), dtype=np.uint8)
             import cv2
             cv2.putText(annotated, "INVALID BOARD VIEW", (15, 35),
@@ -154,7 +200,7 @@ class FairStrikePipeline:
                         cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 255), 1)
             return FrameResult(
                 index, board, annotated, None, [], [],
-                self.shot_detector.state.value, None, None, None,
+                ShotState.READY.value, None, None, None,
                 striker_baseline_side="unknown",
                 board_valid=False,
                 board_validation_message=val.message,
@@ -185,13 +231,26 @@ class FairStrikePipeline:
             verdict = self.rule_engine.evaluate(RuleContext(shot, board.shape[1]))
             verdict, evidence_path = self._record_shot(board, detections, shot, verdict)
 
-        # Live baseline side: use shot's locked side if shot just finished, else detect from current striker
-        if shot is not None and shot.baseline_side != "unknown":
+        # Geometric baseline evaluation & diagnostics
+        diag = evaluate_striker_baseline(
+            striker.center if striker else None,
+            board.shape[1],
+            striker.confidence if striker else 0.0,
+        )
+
+        # Live baseline side of the striker in THIS frame:
+        # 1. If a shot is in progress, use the locked shot baseline side (authoritative shot owner)
+        # 2. If striker is detected in this frame, use diag.classification (authoritative geometric truth)
+        # 3. If a shot just finished in this frame, use shot.baseline_side for the completed shot
+        # 4. If striker is absent, baseline classification for this frame is strictly "unknown".
+        if self.shot_detector.state in (ShotState.STRIKER_MOVING, ShotState.OBJECTS_MOVING) and self.shot_detector._shot_baseline_side != "unknown":
+            live_side = self.shot_detector._shot_baseline_side
+        elif striker is not None:
+            live_side = diag.classification
+        elif shot is not None and shot.baseline_side != "unknown":
             live_side = shot.baseline_side
-        elif striker is not None and self.shot_detector.state.value == "READY":
-            live_side = get_striker_baseline_side(striker.center, board.shape[1])
         else:
-            live_side = getattr(self.shot_detector, "_ready_baseline_side", "unknown")
+            live_side = "unknown"
 
         # Determine 8-state live umpire state & message
         if shot is not None and verdict is not None:
@@ -215,10 +274,10 @@ class FairStrikePipeline:
             live_message = "Striker not detected on board."
         elif live_side == "unknown":
             live_state = LiveUmpireState.BASELINE_UNKNOWN
-            live_message = "Striker detected outside valid baselines – baseline unknown."
+            live_message = f"Striker outside valid baselines: {diag.message}"
         else:
             live_state = LiveUmpireState.WAITING_FOR_SHOT
-            live_message = f"Striker ready on {live_side} baseline – waiting for shot."
+            live_message = f"Striker ready on {live_side} baseline ({int(diag.confidence * 100)}% conf) – waiting for shot."
 
         return FrameResult(
             index, board, annotated, striker, coins, tracks,
@@ -228,6 +287,8 @@ class FairStrikePipeline:
             board_validation_message="Board valid.",
             live_state=live_state,
             live_message=live_message,
+            baseline_diagnostic=diag,
+            frame_timestamp=utc_now_iso(),
         )
 
     def _record_shot(self, board, detections, shot: ShotInfo, verdict: Verdict) -> Tuple[Verdict, Optional[Path]]:

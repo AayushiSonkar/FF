@@ -8,6 +8,13 @@ import cv2
 import numpy as np
 
 from src import config
+from src.board.board_calibration import (
+    evaluate_striker_baseline,
+    BASELINE_MIN_RATIO,
+    BASELINE_MAX_RATIO,
+    BASELINE_LATERAL_MIN,
+    BASELINE_LATERAL_MAX,
+)
 from src.objects.detection_common import (
     KIND_COIN_BLACK,
     KIND_COIN_WHITE,
@@ -26,13 +33,43 @@ _COLORS = {
 
 
 def draw_detections(board_bgr: np.ndarray, detections: Sequence[Detection]) -> np.ndarray:
-    """Draw circles and labels for detected objects on a copy of the board view."""
+    """Draw circles and labels for detected objects on a copy of the board view.
+
+    Also draws the top (P2) and bottom (P1) baseline ROI rectangles so engineers
+    can verify that the striker is classified against the correct zones.
+    """
     out = board_bgr.copy()
+    h, w = out.shape[:2]
+    size = w
+
+    # --- Baseline ROI overlays ---
+    lat_x1 = int(size * BASELINE_LATERAL_MIN)
+    lat_x2 = int(size * BASELINE_LATERAL_MAX)
+    top_y1 = int(size * BASELINE_MIN_RATIO)
+    top_y2 = int(size * BASELINE_MAX_RATIO)
+    bot_y1 = int(size * (1.0 - BASELINE_MAX_RATIO))
+    bot_y2 = int(size * (1.0 - BASELINE_MIN_RATIO))
+    # Cyan rectangle = P2 (top baseline)
+    cv2.rectangle(out, (lat_x1, top_y1), (lat_x2, top_y2), (255, 200, 0), 1)
+    cv2.putText(out, "P2 baseline", (lat_x1 + 2, top_y1 + 13),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 200, 0), 1)
+    # Orange rectangle = P1 (bottom baseline)
+    cv2.rectangle(out, (lat_x1, bot_y1), (lat_x2, bot_y2), (0, 200, 255), 1)
+    cv2.putText(out, "P1 baseline", (lat_x1 + 2, bot_y2 - 4),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 200, 255), 1)
+
     for det in detections:
         color = _COLORS.get(det.kind, (255, 255, 255))
         center = (int(round(det.center[0])), int(round(det.center[1])))
         cv2.circle(out, center, int(round(det.radius)), color, 2)
-        cv2.putText(out, det.kind.replace("coin_", ""), (center[0] + 6, center[1] - 6),
+        if det.kind == KIND_STRIKER:
+            # Crosshair marker + baseline classification label
+            cv2.drawMarker(out, center, color, cv2.MARKER_CROSS, 20, 2)
+            diag = evaluate_striker_baseline(det.center, size)
+            label = f"striker ({center[0]},{center[1]}) {diag.classification.upper()}"
+        else:
+            label = det.kind.replace("coin_", "")
+        cv2.putText(out, label, (center[0] + 6, center[1] - 6),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
     return out
 

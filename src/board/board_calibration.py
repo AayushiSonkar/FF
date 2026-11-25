@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -11,12 +11,15 @@ BOARD_VIEW_SIZE = 600  # normalized board view: 600 x 600 pixels
 POCKET_RADIUS_RATIO = 0.045  # pocket radius = size * ratio
 POCKET_INSET_RATIO = 0.075   # pocket centre inside the corner (measured on a real digital board frame)
 
-# Striker baseline band (assumption): 4%..16% in from any board edge,
-# and 14%..86% along that edge (excluding the pocket corners).
-BASELINE_MIN_RATIO = 0.04
-BASELINE_MAX_RATIO = 0.16
-BASELINE_LATERAL_MIN = 0.14
-BASELINE_LATERAL_MAX = 0.86
+# Striker baseline band (calibrated from actual digital and physical board frames):
+# Baseline lines run horizontally at distance ~100px from top and bottom edges (600x600 view).
+# Band covers 5% to 25% from board edge (30px to 150px), covering outer line, inner line,
+# baseline circles, and striker radius (r ≈ 20px).
+# Lateral span covers 12% to 88% along the edge (72px to 528px), safely avoiding corner pockets.
+BASELINE_MIN_RATIO = 0.05
+BASELINE_MAX_RATIO = 0.25
+BASELINE_LATERAL_MIN = 0.12
+BASELINE_LATERAL_MAX = 0.88
 
 Point = Tuple[float, float]
 
@@ -88,7 +91,130 @@ def pocket_centers(size: int = BOARD_VIEW_SIZE) -> List[Point]:
     return [(inset, inset), (far, inset), (far, far), (inset, far)]
 
 
-def get_striker_baseline_side(point: Point, size: int = BOARD_VIEW_SIZE) -> str:
+@dataclass(frozen=True)
+class BaselineDiagnostic:
+    """Detailed geometric diagnostics for striker baseline evaluation."""
+
+    board_size: Tuple[int, int]
+    striker_center: Optional[Tuple[float, float]]
+    top_baseline_roi: Dict[str, Tuple[float, float]]
+    bottom_baseline_roi: Dict[str, Tuple[float, float]]
+    dist_to_top_px: float
+    dist_to_bottom_px: float
+    confidence: float
+    classification: str  # 'player1', 'player2', or 'unknown'
+    message: str
+
+
+def evaluate_striker_baseline(
+    point: Optional[Point],
+    size: int = BOARD_VIEW_SIZE,
+    striker_confidence: float = 1.0,
+) -> BaselineDiagnostic:
+    """
+    Evaluate striker baseline location with geometric distance metrics and confidence.
+
+    In calibrated board view (size × size, y=0 top, y=size-1 bottom):
+      - Top baseline (Player 2): y in [0.05, 0.25] * size, x in [0.12, 0.88] * size
+      - Bottom baseline (Player 1): y in [0.75, 0.95] * size, x in [0.12, 0.88] * size
+    """
+    lat_min = round(size * BASELINE_LATERAL_MIN, 1)
+    lat_max = round(size * BASELINE_LATERAL_MAX, 1)
+    top_y_min = round(size * BASELINE_MIN_RATIO, 1)
+    top_y_max = round(size * BASELINE_MAX_RATIO, 1)
+    bot_y_min = round(size * (1.0 - BASELINE_MAX_RATIO), 1)
+    bot_y_max = round(size * (1.0 - BASELINE_MIN_RATIO), 1)
+
+    top_roi = {"x": (lat_min, lat_max), "y": (top_y_min, top_y_max)}
+    bot_roi = {"x": (lat_min, lat_max), "y": (bot_y_min, bot_y_max)}
+
+    if point is None:
+        return BaselineDiagnostic(
+            board_size=(size, size),
+            striker_center=None,
+            top_baseline_roi=top_roi,
+            bottom_baseline_roi=bot_roi,
+            dist_to_top_px=float("inf"),
+            dist_to_bottom_px=float("inf"),
+            confidence=0.0,
+            classification="unknown",
+            message="Striker not detected on board.",
+        )
+
+    x, y = float(point[0]), float(point[1])
+
+    # Clamped distance to Axis-Aligned Bounding Box (AABB)
+    def aabb_dist(px: float, py: float, x1: float, x2: float, y1: float, y2: float) -> float:
+        dx = max(0.0, x1 - px, px - x2)
+        dy = max(0.0, y1 - py, py - y2)
+        return float(np.hypot(dx, dy))
+
+    d_top = round(aabb_dist(x, y, lat_min, lat_max, top_y_min, top_y_max), 1)
+    d_bot = round(aabb_dist(x, y, lat_min, lat_max, bot_y_min, bot_y_max), 1)
+
+    top_y_center = (top_y_min + top_y_max) / 2.0
+    bot_y_center = (bot_y_min + bot_y_max) / 2.0
+    half_h = (top_y_max - top_y_min) / 2.0
+
+    # 15px tolerance margin beyond nominal AABB absorbs camera perspective noise,
+    # physical board placement tilt, and striker circle centroid detection jitter (~1-3px)
+    # without misclassifying centre or boundary-violating striker placements.
+    baseline_tol = 15.0
+
+    if d_top <= baseline_tol and (d_top < d_bot or d_bot > baseline_tol):
+        # Inside or within tolerance margin of top baseline ROI (Player 2)
+        dist_from_line = abs(y - top_y_center)
+        raw_conf = max(0.65, 1.0 - 0.35 * (dist_from_line / half_h))
+        if d_top > 0.0:
+            raw_conf *= (1.0 - 0.3 * (d_top / baseline_tol))
+        conf = round(min(1.0, raw_conf * max(0.5, striker_confidence)), 3)
+        return BaselineDiagnostic(
+            board_size=(size, size),
+            striker_center=(round(x, 1), round(y, 1)),
+            top_baseline_roi=top_roi,
+            bottom_baseline_roi=bot_roi,
+            dist_to_top_px=d_top,
+            dist_to_bottom_px=d_bot,
+            confidence=conf,
+            classification="player2",
+            message=f"Striker placed on Top Baseline (Player 2) with {int(conf * 100)}% confidence.",
+        )
+    elif d_bot <= baseline_tol and (d_bot < d_top or d_top > baseline_tol):
+        # Inside or within tolerance margin of bottom baseline ROI (Player 1)
+        dist_from_line = abs(y - bot_y_center)
+        raw_conf = max(0.65, 1.0 - 0.35 * (dist_from_line / half_h))
+        if d_bot > 0.0:
+            raw_conf *= (1.0 - 0.3 * (d_bot / baseline_tol))
+        conf = round(min(1.0, raw_conf * max(0.5, striker_confidence)), 3)
+        return BaselineDiagnostic(
+            board_size=(size, size),
+            striker_center=(round(x, 1), round(y, 1)),
+            top_baseline_roi=top_roi,
+            bottom_baseline_roi=bot_roi,
+            dist_to_top_px=d_top,
+            dist_to_bottom_px=d_bot,
+            confidence=conf,
+            classification="player1",
+            message=f"Striker placed on Bottom Baseline (Player 1) with {int(conf * 100)}% confidence.",
+        )
+    else:
+        # Outside both valid baseline ROIs (beyond tolerance) -> strictly UNKNOWN
+        min_d = min(d_top, d_bot)
+        closer_target = "top" if d_top < d_bot else "bottom"
+        return BaselineDiagnostic(
+            board_size=(size, size),
+            striker_center=(round(x, 1), round(y, 1)),
+            top_baseline_roi=top_roi,
+            bottom_baseline_roi=bot_roi,
+            dist_to_top_px=d_top,
+            dist_to_bottom_px=d_bot,
+            confidence=0.0,
+            classification="unknown",
+            message=f"Striker is outside valid baselines ({min_d:.1f}px away from {closer_target} baseline ROI).",
+        )
+
+
+def get_striker_baseline_side(point: Optional[Point], size: int = BOARD_VIEW_SIZE) -> str:
     """
     Return which player's baseline the striker is resting on.
 
@@ -99,18 +225,9 @@ def get_striker_baseline_side(point: Point, size: int = BOARD_VIEW_SIZE) -> str:
 
     Returns 'player1', 'player2', or 'unknown'.
     """
-    x, y = point
-    lat_min = size * BASELINE_LATERAL_MIN
-    lat_max = size * BASELINE_LATERAL_MAX
-    near_min = size * BASELINE_MIN_RATIO    # ~24 px from edge
-    near_max = size * BASELINE_MAX_RATIO    # ~96 px from edge
-
-    if lat_min <= x <= lat_max:
-        if near_min <= y <= near_max:
-            return "player2"                # top baseline
-        if (size - near_max) <= y <= (size - near_min):
-            return "player1"               # bottom baseline
-    return "unknown"
+    if point is None:
+        return "unknown"
+    return evaluate_striker_baseline(point, size).classification
 
 
 def classify_baseline_side_stable(

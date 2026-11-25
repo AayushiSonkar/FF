@@ -109,3 +109,133 @@ def test_rules_can_be_disabled():
     verdict = engine.evaluate(RuleContext(make_shot(striker_start=(300.0, 300.0))))
     assert [r.rule_id for r in engine.rules] == ["R001", "R003", "R004"]
     assert verdict.result == RESULT_VALID
+
+
+def test_all_rules_contains_r001_to_r005():
+    from src.rules.rule_engine import all_rules
+    rules = all_rules()
+    assert [r.rule_id for r in rules] == ["R001", "R002", "R003", "R004", "R005"]
+
+
+def test_queen_not_covered_flags_needs_review():
+    from src.rules.rule_engine import QueenNotCoveredRule, all_rules
+    engine = RuleEngine(all_rules())
+    shot = make_shot(pocketed_coins=["queen"])
+    verdict = engine.evaluate(RuleContext(shot))
+    assert status_of(verdict, "R005") == STATUS_NEEDS_REVIEW
+    assert verdict.is_needs_review
+
+
+def test_queen_covered_in_same_shot_passes():
+    from src.rules.rule_engine import all_rules
+    engine = RuleEngine(all_rules())
+    shot = make_shot(pocketed_coins=["queen", "black"])
+    verdict = engine.evaluate(RuleContext(shot))
+    assert status_of(verdict, "R005") == STATUS_PASS
+    assert verdict.result == RESULT_VALID
+
+
+def test_no_queen_pocketed_passes_r005():
+    from src.rules.rule_engine import all_rules
+    engine = RuleEngine(all_rules())
+    shot = make_shot(pocketed_coins=["white"])
+    verdict = engine.evaluate(RuleContext(shot))
+    assert status_of(verdict, "R005") == STATUS_PASS
+
+
+# ---------------------------------------------------------------------------
+# Tests: Distinguishing confirmed pocket foul from false foul risks
+# ---------------------------------------------------------------------------
+
+def test_r001_hand_occlusion_near_pocket_returns_needs_review():
+    """Striker disappears near pocket but hand occlusion was flagged -> NEEDS_REVIEW, not FOUL."""
+    verdict = evaluate(
+        striker_visible_at_end=False,
+        striker_end=(30.0, 575.0),
+        anomalies=["hand_occlusion"],
+        max_striker_speed=8.0,
+    )
+    assert status_of(verdict, "R001") == STATUS_NEEDS_REVIEW
+    assert verdict.result == RESULT_NEEDS_REVIEW
+    assert not verdict.is_foul
+
+
+def test_r001_tracking_loss_near_pocket_returns_needs_review():
+    """Striker disappears near pocket due to tracking loss -> NEEDS_REVIEW, not FOUL."""
+    verdict = evaluate(
+        striker_visible_at_end=False,
+        striker_end=(30.0, 575.0),
+        anomalies=["tracking_loss"],
+        max_striker_speed=8.0,
+    )
+    assert status_of(verdict, "R001") == STATUS_NEEDS_REVIEW
+    assert verdict.result == RESULT_NEEDS_REVIEW
+    assert not verdict.is_foul
+
+
+def test_r001_frame_drop_near_pocket_returns_needs_review():
+    """Striker disappears near pocket during camera frame drop -> NEEDS_REVIEW, not FOUL."""
+    verdict = evaluate(
+        striker_visible_at_end=False,
+        striker_end=(30.0, 575.0),
+        anomalies=["frame_drop"],
+        max_striker_speed=8.0,
+    )
+    assert status_of(verdict, "R001") == STATUS_NEEDS_REVIEW
+    assert verdict.result == RESULT_NEEDS_REVIEW
+    assert not verdict.is_foul
+
+
+def test_r001_uncertain_disappearance_near_pocket_returns_needs_review():
+    """Striker disappears near pocket with uncertain disappearance flag -> NEEDS_REVIEW, not FOUL."""
+    verdict = evaluate(
+        striker_visible_at_end=False,
+        striker_end=(30.0, 575.0),
+        anomalies=["uncertain_disappearance"],
+        max_striker_speed=8.0,
+    )
+    assert status_of(verdict, "R001") == STATUS_NEEDS_REVIEW
+    assert verdict.result == RESULT_NEEDS_REVIEW
+    assert not verdict.is_foul
+
+
+def test_r001_low_speed_disappearance_near_pocket_returns_needs_review():
+    """Striker disappears near pocket without flick velocity (e.g. hand placed on striker) -> NEEDS_REVIEW."""
+    verdict = evaluate(
+        striker_visible_at_end=False,
+        striker_end=(30.0, 575.0),
+        anomalies=[],
+        max_striker_speed=1.2,  # very low speed, not a real flick
+    )
+    assert status_of(verdict, "R001") == STATUS_NEEDS_REVIEW
+    assert verdict.result == RESULT_NEEDS_REVIEW
+    assert not verdict.is_foul
+
+
+def test_r001_unverified_start_position_near_pocket_returns_needs_review():
+    """Striker start position was unknown before disappearing near pocket -> NEEDS_REVIEW."""
+    verdict = evaluate(
+        striker_visible_at_end=False,
+        striker_start=None,
+        striker_end=(30.0, 575.0),
+        anomalies=[],
+        max_striker_speed=8.0,
+    )
+    assert status_of(verdict, "R001") == STATUS_NEEDS_REVIEW
+    assert verdict.result == RESULT_NEEDS_REVIEW
+    assert not verdict.is_foul
+
+
+def test_r001_confirmed_pocket_with_solid_evidence_returns_foul():
+    """Striker enters pocket with high speed, verified start, and no anomalies -> confirmed FOUL."""
+    verdict = evaluate(
+        striker_visible_at_end=False,
+        striker_start=(300.0, 520.0),
+        striker_end=(30.0, 575.0),
+        anomalies=[],
+        max_striker_speed=15.0,
+    )
+    assert status_of(verdict, "R001") == STATUS_FOUL
+    assert verdict.result == RESULT_FOUL
+    assert verdict.is_foul
+

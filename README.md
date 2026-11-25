@@ -185,7 +185,7 @@ FairStrike provides a streamlined 10-page workflow:
 
 ---
 
-## ⚖️ Implemented Umpiring Rules (R001–R004)
+## ⚖️ Implemented Umpiring Rules (R001–R005)
 
 | Rule ID | Rule Name | Trigger Condition | Real-World Limitation |
 |---|---|---|---|
@@ -193,6 +193,7 @@ FairStrike provides a streamlined 10-page workflow:
 | **R002** | Invalid Striker Placement | Striker launch center outside the $4\% - 16\%$ baseline band before shot initiation. | Sensitive to perspective calibration alignment; hand occlusion at start yields `striker_start_unknown`. |
 | **R003** | Illegal Shot State | Motion fails to settle within 300 frames (~10 seconds). | Ambient lighting flicker or moving room shadows can cause timeouts. |
 | **R004** | Striker Out of Bounds | Striker disappears near the board edge ($\le 6\%$) away from pockets. | Hand or light glare near the edge can mimic an off-board jump. |
+| **R005** | Queen Not Covered (Prototype) | Queen pocketed without covering coin in same shot. Flagged as `NEEDS_REVIEW`. | Multi-shot cover tracking requires umpire confirmation in prototype. |
 
 ---
 
@@ -210,19 +211,64 @@ Validation was conducted on diverse real-world and digital calibrated boards:
 
 ---
 
+## 📚 Developer Handover & Documentation Index
+
+Comprehensive documentation has been prepared for developers, users, and examiners:
+
+- **[PROJECT_ARCHITECTURE.md](PROJECT_ARCHITECTURE.md):** 17-stage end-to-end pipeline data flow, module inventory, architecture diagrams, and design principles.
+- **[DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md):** Full setup, virtual environment, dependencies, coding standards, and step-by-step instructions for adding rules.
+- **[TESTING_GUIDE.md](TESTING_GUIDE.md):** Complete test inventory (32 suites, **302 passing tests**), automated test commands, and live camera testing protocols.
+- **[USER_GUIDE.md](USER_GUIDE.md):** End-user operational manual covering match setup, calibration, live umpiring, scoreboard management, and results export.
+- **[KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md):** Explicit documentation of computer vision limitations, prototype constraints, and hardware assumptions.
+- **[FAIRSTRIKE_VIVA_MASTER_GUIDE.md](FAIRSTRIKE_VIVA_MASTER_GUIDE.md):** Complete viva examination preparation guide, defense scripts, and top technical questions.
+
+---
+
+## 🧪 Testing Suite Execution
+
+The project features a suite of **302 automated unit, integration, and end-to-end tests** (100% pass rate) covering computer vision, tracking, foul evaluation, turn management, and the Streamlit dashboard:
+
+```powershell
+# Run the entire test suite (302 passing tests)
+$env:PYTHONPATH='D:\FairStrike_Final'
+.\.venv\Scripts\python.exe -m pytest tests/
+
+# Run the turn switching lifecycle acceptance tests (6 camera scenarios)
+.\.venv\Scripts\python.exe -m pytest tests/test_turn_switching_lifecycle.py -v
+
+# Run the game engine winner and summary tests
+.\.venv\Scripts\python.exe -m pytest tests/test_game_engine_features.py -v
+
+# Run the striker baseline detection and diagnostics test suite
+.\.venv\Scripts\python.exe -m pytest tests/test_baseline_detection_diagnostics.py
+
+# Run the rule engine test suite (R001–R005)
+.\.venv\Scripts\python.exe -m pytest tests/test_rules.py
+
+# Run realistic full-match simulation tests (Aarushi vs Aayushi)
+.\.venv\Scripts\python.exe -m pytest tests/test_phase10_realistic_match.py
+```
+
+> **Note on Testing Environments:**  
+> "Prototype testing was performed using a simulated/digital carrom-board environment because a physical board was not available." Automated Pytest tests run against synthetic frames and captured digital carrom matrices. Testing with physical hardware and phone cameras requires interactive human play following the manual test protocol described in [TESTING_GUIDE.md](TESTING_GUIDE.md).
+
+---
+
 ## 🔒 Security & Cloud Privacy
 
 - **Zero Credential Exposure:** Private keys and service account JSONs are strictly excluded via `.gitignore`.
-- **Graceful Local Mode:** In the absence of `.env` cloud credentials, the system functions seamlessly in offline local mode without throwing exceptions.
+- **Graceful Local Mode:** In the absence of `.env` cloud credentials or a valid Firebase service account JSON, the system functions seamlessly in offline local mode. All match records and forensic images are saved to `data/games/` and player profiles to `data/players/`.
 - **Zero-Blob Database Policy:** Heavy binary images remain on local disk; only lightweight string references are stored in Firestore.
 
 ---
 
-## ⚠️ Known Academic Limitations
+## ⚠️ Known Academic & Prototype Limitations
 
-1. **Center Cluster Occlusion:** In tight center coin clusters, overlapping coins (>50%) hide circular edge perimeters, leading to partial candidate detection.
-2. **Fixed-Angle Overhead Geometry:** Single 2D overhead camera cannot measure sub-millimeter baseline circle touching ("cut foul") or track player elbow fouls.
-3. **Lighting Sensitivity:** Direct specular sunlight or extreme yellow/blue room lighting shifts HSV color values, requiring the user to sample color references via the Calibration UI.
+1. **Digital / Simulated Screen Testing:** Prototype testing is conducted using a simulated/digital carrom-board environment displayed on a laptop screen and captured through a phone camera (DroidCam / Iriun) due to the unavailability of a physical wooden carrom board.
+2. **Hand Occlusion Near Pockets (Case Study: `game_096`):** When a player quickly retrieves a striker near a pocket with their hand, the sudden occlusion can cause the striker to disappear near the pocket zone ($< 67.5\text{ px}$), deterministically triggering an R001 Striker Pocketed foul.
+3. **Center Cluster Occlusion:** In tight center coin clusters, overlapping coins (>50%) hide circular edge perimeters, leading to partial candidate detection.
+4. **Fixed-Angle Overhead Geometry:** Single 2D overhead camera cannot measure sub-millimeter baseline circle touching ("cut foul") or track player elbow fouls.
+5. **Lighting Sensitivity:** Direct specular sunlight or extreme yellow/blue room lighting shifts HSV color values, requiring the user to sample color references via the Calibration UI.
 
 ---
 

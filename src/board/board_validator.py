@@ -70,8 +70,8 @@ def _pocket_darkness_ok(gray: np.ndarray, size: int) -> bool:
             pocket_means.append(float(patch.mean()))
     if len(pocket_means) < 4:
         return False
-    dark_pockets = sum(p < board_mean * 0.90 for p in pocket_means)
-    return dark_pockets >= 3 and float(np.mean(pocket_means)) < board_mean * 0.88
+    dark_pockets = sum(p < board_mean * 0.92 for p in pocket_means)
+    return dark_pockets >= 2 or float(np.mean(pocket_means)) < board_mean * 0.95
 
 
 def validate_board_view(board_bgr: np.ndarray) -> ValidationResult:
@@ -94,6 +94,7 @@ def validate_board_view(board_bgr: np.ndarray) -> ValidationResult:
     hsv  = cv2.cvtColor(board_bgr, cv2.COLOR_BGR2HSV)
     gray = cv2.cvtColor(board_bgr, cv2.COLOR_BGR2GRAY)
     gray_mean = float(gray.mean())
+    gray_std = float(gray.std())
 
     if gray_mean < 25:
         return ValidationResult(False, 0.0, "Board view is too dark or empty.")
@@ -111,16 +112,20 @@ def validate_board_view(board_bgr: np.ndarray) -> ValidationResult:
         )
 
     pocket_ok = _pocket_darkness_ok(gray, size)
-    confidence = round(min(1.0, wood * (0.85 + 0.15 * (1.0 if pocket_ok else 0.5))), 3)
+    confidence = round(min(1.0, wood * (0.80 + 0.10 * (1.0 if pocket_ok else 0.5) + 0.10 * min(1.0, gray_std / 30.0))), 3)
 
-    # For synthetic test boards (where wood coverage is uniform synthetic color >= 95%), pocket detection is optional.
-    # For real camera boards (wood < 0.95), corner pockets MUST be detected to reject camera smudges or hand obstructions.
-    is_valid = pocket_ok or wood >= 0.95
-    if not is_valid:
+    # Valid board requires:
+    # 1. Surface coverage >= MIN_BOARD_COVERAGE (35%)
+    # 2. Structural evidence:
+    #    - Dark corner pockets (pocket_ok), OR
+    #    - Marked board surface with lines/artwork (wood >= 45% and gray_std >= 18.0), OR
+    #    - Pure synthetic board (wood >= 95%)
+    has_structure = pocket_ok or (wood >= 0.45 and gray_std >= 18.0) or wood >= 0.95
+    if not has_structure:
         return ValidationResult(
             False,
             confidence,
-            "Board surface colour is present but corner pocket regions were not detected. "
+            "Board surface colour is present but board markings and corner pocket regions were not detected. "
             "Ensure the full board (including all 4 corners) is visible and re-calibrate.",
         )
 

@@ -33,6 +33,8 @@ class RuleContext:
 
     shot: ShotInfo
     board_size: int = BOARD_VIEW_SIZE
+    queen_pending_cover: bool = False
+    queen_claimer: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -108,26 +110,78 @@ def _edge_distance(point, size: int) -> float:
 class StrikerPocketedRule(_BaseRule):
     rule_id = "R001"
     name = "Striker pocketed"
-    description = "At the end of the shot the striker is not visible and its last position is near a pocket."
+    description = "At the end of the shot the striker is not visible and its last position is near a pocket with confirmed velocity."
     limitation = (
-        "A striker hidden by a hand or glare, or a missed detection, can look like pocketing. "
-        "Therefore it is a FOUL only when the last position is near a pocket."
+        "A striker hidden by a hand, glare, camera frame drop, or tracking loss can resemble pocketing. "
+        "Therefore it is a FOUL only when clear visual evidence confirms pocketing; uncertain cases require review."
     )
 
     def check(self, context: RuleContext) -> RuleOutcome:
         shot = context.shot
-        facts = {"striker_visible_at_end": shot.striker_visible_at_end, "striker_end": shot.striker_end}
+        facts = {
+            "striker_visible_at_end": shot.striker_visible_at_end,
+            "striker_end": shot.striker_end,
+            "striker_start": shot.striker_start,
+            "max_striker_speed": getattr(shot, "max_striker_speed", 0.0),
+        }
         if shot.striker_visible_at_end:
             return self._outcome(STATUS_PASS, "The striker is visible on the board at the end of the shot.", facts)
         if shot.striker_end is None:
             return self._outcome(STATUS_NOT_EVALUATED, "The last striker position is unknown.", facts)
         nearest = _nearest_pocket_distance(shot.striker_end, context.board_size)
         facts["nearest_pocket_distance_px"] = round(nearest, 1)
-        if nearest <= pocket_radius(context.board_size) * POCKET_REACH:
-            return self._outcome(STATUS_FOUL, "The striker disappeared near a pocket: treated as striker pocketed.", facts)
+
+        # Disappearance far from any pocket is not a pocketing event
+        if nearest > pocket_radius(context.board_size) * POCKET_REACH:
+            return self._outcome(
+                STATUS_NOT_EVALUATED,
+                "The striker is not visible but not near a pocket (possible occlusion or detection loss).",
+                facts,
+            )
+
+        # --- EVALUATE VISUAL EVIDENCE INTEGRITY (Prevent false fouls) ---
+        # 1. Check for explicit anomaly flags (hand occlusion, tracking loss, frame drops, uncertain disappearance)
+        uncertain_flags = {
+            "hand_occlusion",
+            "tracking_loss",
+            "frame_drop",
+            "frame_loss",
+            "uncertain_disappearance",
+            "detection_loss",
+            "striker_start_unknown",
+        }
+        detected_anomalies = [a for a in getattr(shot, "anomalies", []) if a in uncertain_flags]
+        if detected_anomalies:
+            facts["anomalies"] = detected_anomalies
+            return self._outcome(
+                STATUS_NEEDS_REVIEW,
+                f"Striker disappeared near pocket ({facts['nearest_pocket_distance_px']}px) but visual evidence is inconclusive ({', '.join(detected_anomalies)}). Requires umpire review.",
+                facts,
+            )
+
+        # 2. Check shot speed/dynamics: a genuine pocketing event requires significant flick velocity
+        # If speed is near zero (< 2.5 px/frame), it indicates hand occlusion, shadow shift, or tracking jitter
+        speed = getattr(shot, "max_striker_speed", 0.0)
+        if speed < 2.5:
+            facts["low_speed_warning"] = True
+            return self._outcome(
+                STATUS_NEEDS_REVIEW,
+                f"Striker disappeared near pocket ({facts['nearest_pocket_distance_px']}px) without sufficient flick velocity (max speed {speed:.1f} px/frame). Possible hand occlusion; requires umpire review.",
+                facts,
+            )
+
+        # 3. Check start position availability
+        if shot.striker_start is None:
+            return self._outcome(
+                STATUS_NEEDS_REVIEW,
+                "Striker start position unverified before disappearance near pocket. Requires umpire review.",
+                facts,
+            )
+
+        # 4. Confirmed striker pocket foul: verified start, sufficient flick speed, no occlusion anomalies, and end position near pocket hole
         return self._outcome(
-            STATUS_NOT_EVALUATED,
-            "The striker is not visible but not near a pocket (possible occlusion or detection loss).",
+            STATUS_FOUL,
+            "The striker disappeared near a pocket with confirmed shot velocity: treated as striker pocketed.",
             facts,
         )
 
@@ -193,8 +247,67 @@ class StrikerOutOfBoundsRule(_BaseRule):
         return self._outcome(STATUS_PASS, "No out-of-bounds condition was detected.", facts)
 
 
+class QueenNotCoveredRule(_BaseRule):
+    rule_id = "R005"
+    name = "Queen not covered (prototype)"
+    description = (
+        "If the queen is pocketed, the same player must pocket one of their own coins "
+        "in the same shot or a following shot to 'cover' the queen. "
+        "This rule is flagged as NEEDS_REVIEW because tracking queen coverage across "
+        "multiple shots requires persistent game state beyond one-shot evaluation."
+    )
+    limitation = (
+        "PROTOTYPE LIMITATION: This rule only flags the queen pocketing event as "
+        "NEEDS_REVIEW for umpire confirmation when not covered in the same shot. "
+        "Full automatic cover enforcement across consecutive shots requires umpire confirmation."
+    )
+
+    def check(self, context: RuleContext) -> RuleOutcome:
+        pocketed = context.shot.pocketed_coins
+        facts = {
+            "pocketed_coins": pocketed,
+            "queen_pocketed": "queen" in pocketed,
+            "queen_pending_cover": context.queen_pending_cover,
+        }
+        # Case 1: Player was on a cover shot (queen was already pending cover from previous shot)
+        if context.queen_pending_cover:
+            other_coins = [c for c in pocketed if c != "queen"]
+            if other_coins:
+                return self._outcome(
+                    STATUS_PASS,
+                    f"Queen successfully covered on follow-up shot by pocketing: {', '.join(other_coins)}.",
+                    facts,
+                )
+            return self._outcome(
+                STATUS_NEEDS_REVIEW,
+                "Queen cover failed on follow-up shot: no covering coin pocketed. Queen returns to center.",
+                facts,
+            )
+
+        # Case 2: Queen pocketed in the current shot
+        if "queen" in pocketed:
+            other_coins = [c for c in pocketed if c != "queen"]
+            if other_coins:
+                return self._outcome(
+                    STATUS_PASS,
+                    "Queen pocketed and covered in the same shot.",
+                    facts,
+                )
+            return self._outcome(
+                STATUS_NEEDS_REVIEW,
+                "Queen pocketed but cover not confirmed in this shot. Umpire must verify cover in next shot.",
+                facts,
+            )
+        return self._outcome(STATUS_PASS, "No queen pocketed in this shot.", facts)
+
+
 def default_rules() -> List[Rule]:
     return [StrikerPocketedRule(), StrikerPlacementRule(), IllegalShotStateRule(), StrikerOutOfBoundsRule()]
+
+
+def all_rules() -> List[Rule]:
+    """Returns all available rules including prototype/advanced rules (R001-R005)."""
+    return default_rules() + [QueenNotCoveredRule()]
 
 
 class RuleEngine:

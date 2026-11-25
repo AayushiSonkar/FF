@@ -108,6 +108,11 @@ class TurnManager:
         self.turn_history: List[TurnRecord] = []
         self.active_shot_in_progress: bool = False
 
+        # Persistent Queen state across shots (Carrom cover rules)
+        self.queen_status: str = "on_board"      # "on_board", "pending_cover", "covered"
+        self.queen_claimer: Optional[str] = None # "player1" or "player2"
+        self.require_queen_cover: bool = False   # Opt-in strict international cover rules
+
     @property
     def current_player_id(self) -> str:
         return self.player1_id if self.current_turn == "player1" else self.player2_id
@@ -178,21 +183,59 @@ class TurnManager:
                 self.score_player2 = max(0, self.score_player2 - 1)
             score_gain = -1
             retained = False
+            if self.require_queen_cover and self.queen_status == "pending_cover" and self.queen_claimer == self.current_turn:
+                self.queen_status = "on_board"
+                self.queen_claimer = None
         elif is_needs_review:
             # Uncertain / insufficient evidence: no foul penalty, no foul count increment
             score_gain = 0
             retained = False
         else:
-            # Score calculation: +1 per standard own coin, +3 for queen, opponent coin goes to opponent
-            for coin in pocketed:
-                c_clean = str(coin).lower().replace("coin_", "")
-                if c_clean == "queen":
+            # Evaluate persistent queen cover across shots if strict mode enabled
+            if self.require_queen_cover and self.queen_status == "pending_cover" and self.queen_claimer == self.current_turn:
+                active_color = self.player1_color if self.current_turn == "player1" else self.player2_color
+                own_covered = any(str(c).lower().replace("coin_", "") == active_color for c in pocketed)
+                if own_covered:
                     if self.current_turn == "player1":
                         self.score_player1 += 3
                     else:
                         self.score_player2 += 3
                     score_gain += 3
-                    own_pocketed = True
+                    self.queen_status = "covered"
+                    self.queen_claimer = None
+                else:
+                    self.queen_status = "on_board"
+                    self.queen_claimer = None
+
+            # Score calculation: +1 per standard own coin, +3 for queen, opponent coin goes to opponent
+            for coin in pocketed:
+                c_clean = str(coin).lower().replace("coin_", "")
+                if c_clean == "queen":
+                    if self.require_queen_cover:
+                        active_color = self.player1_color if self.current_turn == "player1" else self.player2_color
+                        covered_same_shot = any(
+                            str(c).lower().replace("coin_", "") == active_color
+                            for c in pocketed if str(c).lower().replace("coin_", "") != "queen"
+                        )
+                        if covered_same_shot:
+                            if self.current_turn == "player1":
+                                self.score_player1 += 3
+                            else:
+                                self.score_player2 += 3
+                            score_gain += 3
+                            self.queen_status = "covered"
+                            own_pocketed = True
+                        else:
+                            self.queen_status = "pending_cover"
+                            self.queen_claimer = self.current_turn
+                            own_pocketed = True
+                    else:
+                        if self.current_turn == "player1":
+                            self.score_player1 += 3
+                        else:
+                            self.score_player2 += 3
+                        score_gain += 3
+                        own_pocketed = True
                 elif c_clean == self.player1_color:
                     self.score_player1 += 1
                     if self.current_turn == "player1":
@@ -288,6 +331,8 @@ class TurnManager:
             "shot_number": self.shot_number,
             "active_turn": self.current_turn,
             "current_player_name": self.current_player_name,
+            "queen_status": self.queen_status,
+            "queen_claimer": self.queen_claimer,
         }
 
     def to_dict(self) -> Dict[str, Any]:
@@ -307,6 +352,9 @@ class TurnManager:
             "shots_player2": self.shots_player2,
             "fouls_player1": self.fouls_player1,
             "fouls_player2": self.fouls_player2,
+            "queen_status": self.queen_status,
+            "queen_claimer": self.queen_claimer,
+            "require_queen_cover": self.require_queen_cover,
             "turn_history": [t.to_dict() for t in self.turn_history],
         }
 
@@ -329,5 +377,8 @@ class TurnManager:
         tm.shots_player2 = data.get("shots_player2", 0)
         tm.fouls_player1 = data.get("fouls_player1", 0)
         tm.fouls_player2 = data.get("fouls_player2", 0)
+        tm.queen_status = data.get("queen_status", "on_board")
+        tm.queen_claimer = data.get("queen_claimer", None)
+        tm.require_queen_cover = data.get("require_queen_cover", False)
         tm.turn_history = [TurnRecord.from_dict(t) for t in data.get("turn_history", [])]
         return tm
