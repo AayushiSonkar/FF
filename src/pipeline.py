@@ -126,6 +126,11 @@ class FairStrikePipeline:
         self._last_striker_center: Optional[Point] = None
         self.event_log: List[Dict[str, Any]] = []
         self._last_shooter_name: str = ""   # name of the player who took the last completed shot
+        self._pre_shot_board: Optional[np.ndarray] = None
+        self._pre_shot_detections: List[Detection] = []
+        self._shot_start_board: Optional[np.ndarray] = None
+        self._shot_start_detections: List[Detection] = []
+        self._shot_start_coins_snapshot: List[Dict[str, Any]] = []
 
         if turn_manager is not None:
             self.turn_manager = turn_manager
@@ -222,8 +227,28 @@ class FairStrikePipeline:
         ).coins
         detections = ([striker] if striker else []) + coins
 
+        prev_fsm_state = self.shot_detector.state
         tracks = self.tracker.update(detections, index)
         shot = self.shot_detector.update(tracks, index)
+        if prev_fsm_state == ShotState.READY and self.shot_detector.state != ShotState.READY:
+            self._shot_start_board = (
+                self._pre_shot_board.copy() if self._pre_shot_board is not None else board.copy()
+            )
+            self._shot_start_detections = (
+                list(self._pre_shot_detections) if self._pre_shot_detections else list(detections)
+            )
+            self._shot_start_coins_snapshot = [
+                {
+                    "track_id": t.track_id,
+                    "kind": t.kind,
+                    "pos": [round(float(t.position[0]), 1), round(float(t.position[1]), 1)],
+                }
+                for t in tracks
+                if t.group == "coin" and t.visible
+            ]
+        elif self.shot_detector.state == ShotState.READY and shot is None:
+            self._pre_shot_board = board.copy()
+            self._pre_shot_detections = list(detections)
         annotated = draw_detections(board, detections)
 
         verdict, evidence_path = None, None
@@ -347,6 +372,8 @@ class FairStrikePipeline:
         prev_turn = self.turn_manager.current_turn
         prev_player_name = self.turn_manager.current_player_name
         prev_player_id = self.turn_manager.current_player_id
+        score_before_p1 = self.turn_manager.score_player1
+        score_before_p2 = self.turn_manager.score_player2
         self._last_shooter_name = prev_player_name  # store for live message display
 
         # Determine reason message
@@ -375,7 +402,14 @@ class FairStrikePipeline:
         self.game.turn_history = [t.to_dict() for t in self.turn_manager.turn_history]
 
         if verdict.is_foul or verdict.is_needs_review:
-            evidence_path = save_evidence(board, detections, verdict, self.game.game_id,
+            # For pre-shot placement violations (R002), save the actual shot-start snapshot
+            use_start_snapshot = (
+                verdict.primary_rule_id == "R002"
+                and self._shot_start_board is not None
+            )
+            ev_board = self._shot_start_board if use_start_snapshot else board
+            ev_dets = self._shot_start_detections if use_start_snapshot else detections
+            evidence_path = save_evidence(ev_board, ev_dets, verdict, self.game.game_id,
                                           shot.shot_number, self.games_dir)
             if verdict.is_foul:
                 for outcome in verdict.violations:
@@ -416,13 +450,16 @@ class FairStrikePipeline:
                     "evidence": outcome.evidence,
                 })
 
+        fb_status = "local_only"
         shot_entry = {
             **shot.to_dict(),
             "shot_id": shot_id,
             "match_id": self.game.game_id,
             "game_id": self.game.game_id,
+            "frame_id": self.frame_index,
             "player_id": prev_player_id,
             "player_name": prev_player_name,
+            "shot_owner": prev_turn,
             "shot_number": shot.shot_number,
             "start_timestamp": shot.start_timestamp or utc_now_iso(),
             "completion_timestamp": shot.completion_timestamp or utc_now_iso(),
@@ -435,16 +472,26 @@ class FairStrikePipeline:
             # so that statistics lookups by either key work correctly.
             "player": prev_turn,           # "player1" or "player2"
             "turn": prev_turn,
+            "active_player_before": prev_turn,
+            "active_player_after": new_turn,
+            "coin_positions_before": list(self._shot_start_coins_snapshot),
             "pocketed_coins": shot.pocketed_coins,
+            "pocket_events": shot.pocketed_coin_details,
             "score_delta": turn_rec.score_delta,
             "retained_turn": turn_rec.retained_turn,
+            "score_before_player1": score_before_p1,
+            "score_before_player2": score_before_p2,
             "score_player1": self.game.score_player1,
             "score_player2": self.game.score_player2,
             "baseline_side": shot.baseline_side,
             "evidence_reference": self._relative(evidence_path) if evidence_path else "",
             "evidence_path": self._relative(evidence_path) if evidence_path else "",
+            "firebase_sync_status": fb_status,
         }
         self.game.add_shot(shot_entry)
+        self._shot_start_board = None
+        self._shot_start_detections = []
+        self._shot_start_coins_snapshot = []
 
         # Clean up striker tracks from tracker so next player's placement is cleanly detected
         self.tracker._tracks = {tid: t for tid, t in self.tracker._tracks.items() if t.group != "striker"}
@@ -456,12 +503,19 @@ class FairStrikePipeline:
             message=f"Shot #{shot.shot_number} completed by {prev_player_name} ({prev_turn}). Result: {verdict.result}.",
             details={
                 "shot_number": shot.shot_number,
+                "frame_id": self.frame_index,
                 "player": prev_turn,
                 "player_name": prev_player_name,
                 "baseline_side": shot.baseline_side,
+                "striker_start": shot.striker_start,
+                "striker_end": shot.striker_end,
                 "duration_frames": shot.duration_frames,
                 "result": verdict.result,
                 "pocketed_coins": shot.pocketed_coins,
+                "pocket_events": shot.pocketed_coin_details,
+                "score_before": (score_before_p1, score_before_p2),
+                "score_after": (self.game.score_player1, self.game.score_player2),
+                "next_player": new_turn,
             }
         )
         if verdict.is_foul:
@@ -489,9 +543,10 @@ class FairStrikePipeline:
                 }
             )
 
-        save_game(self.game, self.games_dir)
         if self.firestore is not None and self.firestore.is_connected:
-            self.firestore.upload_game(self.game)
+            ok, fb_msg = self.firestore.upload_game(self.game)
+            shot_entry["firebase_sync_status"] = "synced" if ok else f"failed: {fb_msg}"
+        save_game(self.game, self.games_dir)
         return verdict, evidence_path
 
     def _relative(self, path: Path) -> str:

@@ -45,7 +45,7 @@ class CoinParams:
     queen_min_confidence: float = 0.52    # queen needs stronger evidence than a plain coin
     # Board geometry exclusion zones (as fractions of board_size)
     center_exclusion_radius: float = 0.08  # ignore the printed centre rosette (radius < 8% → 48px on 600px board)
-    edge_exclusion_margin: float = 0.07    # ignore the outer decorative strip (7% = 42px each side)
+    edge_exclusion_margin: float = 0.04    # ignore the outer decorative frame strip (4% = 24px each side)
 
 
 @dataclass
@@ -106,7 +106,7 @@ def detect_coins(
     """Find coins in the board view. Detections passed in `exclude` (e.g. the striker) are skipped."""
     size = board_bgr.shape[1]
     pockets = pocket_centers(size)
-    pocket_limit = pocket_radius(size) * 1.2
+    pocket_limit = pocket_radius(size) * 1.05
 
     # Pre-compute exclusion thresholds.
     # 1. Centre rosette: circular printed artwork that generates many false white detections.

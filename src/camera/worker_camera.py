@@ -43,7 +43,7 @@ Source = Union[int, str]
 WORKER_SCRIPT = Path(__file__).resolve()
 RESTART_PAUSE_SECONDS = 1.5       # a released camera is not restarted sooner than this
 HEARTBEAT_TIMEOUT_SECONDS = 20.0  # the child stops itself if the app stops touching the "alive" file
-RING_BUFFER_SIZE = 8              # rolling chronological frame buffer for catching fast shots
+RING_BUFFER_SIZE = 24             # rolling chronological frame buffer (~0.8-1.0s at 25-30fps) for fast shots
 HINT = (
     "Close other apps that may be using the camera (for example the Windows Camera app or a browser tab), "
     "make sure the phone camera app/client is connected and started, then try again."
@@ -240,9 +240,10 @@ class WorkerCamera:
         self._last_ring_seq = max(0, ring[-1][0] - 1) if ring else 0
         return True
 
-    def read_pending_frames(self, max_batch: int = 4) -> List[np.ndarray]:
+    def read_pending_frames(self, max_batch: int = 12) -> List[np.ndarray]:
         """Return up to `max_batch` unread chronological frames from the ring buffer.
 
+        Drains oldest-unread first so short fast-shot bursts are never skipped.
         Falls back to single `read_frame()` if the active worker does not write ring files.
         """
         if self._proc is None or self._dir is None:
@@ -257,7 +258,12 @@ class WorkerCamera:
             if ring:
                 new_entries = [(seq, p) for seq, p in ring if seq > self._last_ring_seq]
                 if new_entries:
-                    batch = new_entries[-max(1, max_batch):]
+                    limit = max(1, max_batch)
+                    # Drain chronologically; only jump to most recent if buffer is nearly full
+                    if len(new_entries) >= RING_BUFFER_SIZE - 4:
+                        batch = new_entries[-limit:]
+                    else:
+                        batch = new_entries[:limit]
                     frames: List[np.ndarray] = []
                     for seq, path in batch:
                         decoded = self._validate_frame(self._load_path(path))
@@ -384,7 +390,7 @@ def _atomic_write_jpg(tmp_path: Path, dest_path: Path, payload: bytes) -> None:
             os.replace(tmp_path, dest_path)
             return
         except PermissionError:  # Windows: the reader has the file open for a moment
-            time.sleep(0.005)
+            time.sleep(0.002)
 
 
 def _publish(out: Path, frame: np.ndarray, seq: int = 0) -> None:
@@ -448,7 +454,7 @@ def _worker_main(argv=None) -> int:
                     print("WORKER: the camera stopped delivering frames, exiting", flush=True)
                     break
                 time.sleep(0.02)
-            time.sleep(0.005)
+            time.sleep(0.002)
     finally:
         capture.release()
     return 0

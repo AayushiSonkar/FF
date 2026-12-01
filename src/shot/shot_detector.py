@@ -13,6 +13,7 @@ LIMITATIONS (honest):
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -97,11 +98,16 @@ class ShotDetector:
         self._moved_coins: set = set()
         self._max_striker_speed = 0.0
         self._striker_id: Optional[int] = None
+        self._start_striker_id: Optional[int] = None
         self._last_striker_pos: Optional[Point] = None
         self._start_striker_pos: Optional[Point] = None
         self._coin_ids_before: List[int] = []
+        self._coin_ids_seen: set = set()
         self._coin_kinds: Dict[int, str] = {}
         self._last_coin_positions: Dict[int, Point] = {}
+        self._coin_velocities: Dict[int, Tuple[float, float]] = {}
+        self._coin_first_seen: Dict[int, Tuple[int, Point]] = {}
+        self._coin_last_seen_frame: Dict[int, int] = {}
         self._coin_start_positions: Dict[int, Point] = {}
         self._shot_baseline_side: str = "unknown"   # locked when shot starts
         self._frame_drop_detected: bool = False
@@ -148,7 +154,18 @@ class ShotDetector:
             self._last_striker_pos = striker.position
             self._max_striker_speed = max(self._max_striker_speed, striker.speed)
         for coin in visible_coins:
-            if coin.speed > self.params.move_threshold:
+            self._coin_ids_seen.add(coin.track_id)
+            if coin.track_id not in self._coin_first_seen:
+                self._coin_first_seen[coin.track_id] = (frame_index, coin.position)
+            self._coin_last_seen_frame[coin.track_id] = frame_index
+            self._coin_kinds[coin.track_id] = coin.kind
+            self._last_coin_positions[coin.track_id] = coin.position
+            if coin.speed >= 2.0:
+                self._coin_velocities[coin.track_id] = coin.velocity
+            start_p = self._coin_start_positions.get(coin.track_id)
+            if self._is_track_moving(coin, self.params.move_threshold) or (
+                start_p is not None and distance(coin.position, start_p) > 8.0
+            ):
                 self._moved_coins.add(coin.track_id)
 
         if self.state == ShotState.STRIKER_MOVING:
@@ -215,19 +232,32 @@ class ShotDetector:
         if stable_side == "unknown" and striker is not None and getattr(striker, "position", None) is not None:
             stable_side = get_striker_baseline_side(striker.position)
         locked_side = stable_side
-        locked_pos = self._ready_striker_pos
+        if locked_history:
+            recent_pts = locked_history[-5:]
+            xs = sorted(p[0] for p in recent_pts)
+            ys = sorted(p[1] for p in recent_pts)
+            mid = len(recent_pts) // 2
+            locked_pos = (xs[mid], ys[mid])
+        else:
+            locked_pos = self._ready_striker_pos
         self._reset_cycle()
         self.state = ShotState.STRIKER_MOVING
         self._start_frame = frame_index
         self._start_timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self._striker_id = striker.track_id
+        self._start_striker_id = striker.track_id
         self._last_striker_pos = striker.position
         self._start_striker_pos = locked_pos
         self._coin_ids_before = list(self._ready_coin_ids) or [c.track_id for c in coins]
+        self._coin_ids_seen = set(self._coin_ids_before)
         self._coin_start_positions = {c.track_id: c.position for c in coins if c.visible}
         for c in coins:
             self._coin_kinds[c.track_id] = c.kind
             self._last_coin_positions[c.track_id] = c.position
+            self._coin_first_seen[c.track_id] = (frame_index, c.position)
+            self._coin_last_seen_frame[c.track_id] = frame_index
+            if c.speed >= 2.0:
+                self._coin_velocities[c.track_id] = c.velocity
         self._max_striker_speed = striker.speed
         # Lock the baseline side for this shot (will not change mid-shot)
         self._shot_baseline_side = locked_side
@@ -238,16 +268,50 @@ class ShotDetector:
         return None
 
     def _update_striker_moving(self, striker: Optional[Track], coins: List[Track], frame_index: int) -> Optional[ShotInfo]:
-        striker_gone = striker is None or striker.track_id != self._striker_id or not striker.visible
+        striker_gone = striker is None or striker.track_id != self._start_striker_id or not striker.visible
         disp = 0.0
         if self._start_striker_pos and striker and striker.visible:
             disp = distance(self._start_striker_pos, striker.position)
 
+        # Cancel striker handoff / baseline pickup (e.g. P1 -> P2 turn transfer) before committing a shot
+        if (
+            striker is not None
+            and striker.visible
+            and self._start_striker_id is not None
+            and striker.track_id != self._start_striker_id
+            and self._max_striker_speed < 7.0
+            and not any(
+                c.speed > 5.0
+                or (
+                    c.track_id in self._coin_start_positions
+                    and distance(c.position, self._coin_start_positions[c.track_id]) > 8.0
+                )
+                for c in coins
+            )
+        ):
+            new_side = get_striker_baseline_side(striker.position)
+            if new_side in ("player1", "player2") and new_side != self._shot_baseline_side:
+                self.state = ShotState.READY
+                self._reset_cycle()
+                self._ready_striker_pos = striker.position
+                self._ready_still_frames = 1
+                self._ready_positions_history = [striker.position]
+                self._ready_baseline_side = new_side
+                return None
+
         # Determine if this is a genuine shot (not just a placement adjustment or brief occlusion):
-        # A real shot requires EITHER coins to have moved, significant striker displacement,
+        # A real shot requires EITHER real coin disturbance, significant striker displacement,
         # high striker speed, OR striker truly gone at speed (not just momentary hand occlusion at low speed).
+        real_coin_disturbed = any(
+            tid in self._moved_coins
+            and (
+                (tid in self._coin_start_positions and tid in self._last_coin_positions and distance(self._last_coin_positions[tid], self._coin_start_positions[tid]) > 8.0)
+                or any(c.track_id == tid and c.speed > 5.0 for c in coins)
+            )
+            for tid in self._moved_coins
+        )
         is_real_shot = (
-            bool(self._moved_coins)                              # a coin was disturbed
+            real_coin_disturbed
             or disp >= 25.0                                      # striker travelled far from start
             or self._max_striker_speed >= 7.0                   # striker was flicked fast
             or (striker_gone and self._max_striker_speed >= 5.0) # striker gone only if it was moving quickly
@@ -299,9 +363,9 @@ class ShotDetector:
             if c.visible:
                 self._last_coin_positions[c.track_id] = c.position
                 self._coin_kinds[c.track_id] = c.kind
-                # A coin is disturbed if its speed exceeds move_threshold or it moved > 10px from start
+                # A coin is disturbed if it has real non-jitter motion or moved > 10px from start
                 start_p = self._coin_start_positions.get(c.track_id)
-                if c.speed > self.params.move_threshold or (start_p and distance(c.position, start_p) > 10.0):
+                if self._is_track_moving(c, self.params.move_threshold) or (start_p and distance(c.position, start_p) > 10.0):
                     self._moved_coins.add(c.track_id)
 
         # --- MOTION CHECK: robustly check pieces actually in motion ---
@@ -333,6 +397,114 @@ class ShotDetector:
             return self._finish(striker, coins, frame_index, "timeout" if timed_out else "complete")
         return None
 
+    def _detect_pocketed_coins(
+        self, candidate_ids: Sequence[int], visible_coins: Sequence[Track]
+    ) -> Tuple[List[str], List[Dict]]:
+        """Evaluate vanished coin tracks against pocket proximity and fast-shot trajectory."""
+        pockets = pocket_centers(BOARD_VIEW_SIZE)
+        pr = pocket_radius(BOARD_VIEW_SIZE)
+        reach = pr * 2.5
+        pocketed_coins: List[str] = []
+        pocketed_details: List[Dict] = []
+
+        # Link fast-moving coin track handoffs (vanished at frame f, spawned same-kind at f+1..f+2 within 115px)
+        # so fast shots (>45px/frame) neither lose velocity evidence nor double-count.
+        handoff_parent_to_child: Dict[int, int] = {}
+        implied_velocities: Dict[int, Tuple[float, float]] = {}
+        handoff_pairs = []
+        for parent_id in candidate_ids:
+            p_pos = self._last_coin_positions.get(parent_id)
+            p_frame = self._coin_last_seen_frame.get(parent_id, -1)
+            p_kind = self._coin_kinds.get(parent_id, "")
+            if p_pos is None or p_frame < 0:
+                continue
+            p_vel = self._coin_velocities.get(parent_id, (0.0, 0.0))
+            p_pred = (p_pos[0] + p_vel[0], p_pos[1] + p_vel[1])
+            for child_id, (c_frame, c_pos) in self._coin_first_seen.items():
+                if child_id == parent_id or self._coin_kinds.get(child_id, "") != p_kind:
+                    continue
+                df = c_frame - p_frame
+                if not (1 <= df <= 2):
+                    continue
+                d_link = min(distance(c_pos, p_pos), distance(c_pos, p_pred))
+                if d_link <= 115.0 * df:
+                    handoff_pairs.append((d_link, df, parent_id, child_id, p_pos, c_pos))
+        handoff_pairs.sort()
+        used_parents, used_children = set(), set()
+        for _, df, parent_id, child_id, p_pos, c_pos in handoff_pairs:
+            if parent_id in used_parents or child_id in used_children:
+                continue
+            used_parents.add(parent_id)
+            used_children.add(child_id)
+            handoff_parent_to_child[parent_id] = child_id
+            implied_velocities[child_id] = ((c_pos[0] - p_pos[0]) / df, (c_pos[1] - p_pos[1]) / df)
+
+        for tid in candidate_ids:
+            if tid in handoff_parent_to_child:
+                continue
+            last_pos = self._last_coin_positions.get(tid)
+            if last_pos is None:
+                continue
+            last_vel = self._coin_velocities.get(tid) or implied_velocities.get(tid, (0.0, 0.0))
+            last_f = self._coin_last_seen_frame.get(tid, -1)
+
+            # Skip if a non-vanished track also spawned right at this disappearance point
+            pred_next = (last_pos[0] + last_vel[0], last_pos[1] + last_vel[1])
+            handed_off_visible = any(
+                other_id != tid
+                and other_id not in used_children
+                and 0 <= first_f - last_f <= 2
+                and min(distance(first_pos, last_pos), distance(first_pos, pred_next)) <= 45.0
+                for other_id, (first_f, first_pos) in self._coin_first_seen.items()
+            )
+            if handed_off_visible:
+                continue
+
+            # Skip if a currently visible coin occupies the exact disappearance point
+            if any(c.visible and distance(last_pos, c.position) < 22.0 for c in visible_coins):
+                continue
+
+            nearest_idx, nearest_pocket, min_dist = min(
+                ((i, p, distance(last_pos, p)) for i, p in enumerate(pockets)),
+                key=lambda item: item[2],
+            )
+
+            evidence_type: Optional[str] = None
+            eval_dist = min_dist
+            if min_dist <= reach:
+                evidence_type = "near_pocket"
+            else:
+                spd = math.hypot(last_vel[0], last_vel[1])
+                if spd >= 4.0 and min_dist <= pr * 4.5:
+                    proj_pts = [
+                        (last_pos[0] + last_vel[0] * t, last_pos[1] + last_vel[1] * t)
+                        for t in (0.5, 1.0, 1.5, 2.0, 2.5)
+                    ]
+                    best_proj = min(distance(pt, nearest_pocket) for pt in proj_pts)
+                    occupied_ahead = any(
+                        c.visible and distance(pred_next, c.position) < 28.0 for c in visible_coins
+                    )
+                    if best_proj <= pr * 2.0 and not occupied_ahead:
+                        evidence_type = "trajectory_into_pocket"
+                        eval_dist = best_proj
+
+            if evidence_type is not None:
+                raw_kind = self._coin_kinds.get(tid, "coin")
+                clean_kind = str(raw_kind).lower().replace("coin_", "")
+                pocketed_coins.append(clean_kind)
+                pocketed_details.append({
+                    "track_id": tid,
+                    "kind": clean_kind,
+                    "last_pos": (round(float(last_pos[0]), 1), round(float(last_pos[1]), 1)),
+                    "pocket_index": nearest_idx,
+                    "pocket_center": nearest_pocket,
+                    "pocket_distance": round(eval_dist, 1),
+                    "velocity": (round(float(last_vel[0]), 1), round(float(last_vel[1]), 1)),
+                    "evidence_type": evidence_type,
+                })
+
+        return pocketed_coins, pocketed_details
+
     def _finish(self, striker: Optional[Track], coins: List[Track], frame_index: int, status: str) -> ShotInfo:
         visible_ids = {c.track_id for c in coins}
         striker_visible = bool(striker is not None and striker.visible)
@@ -346,26 +518,8 @@ class ShotDetector:
                 anomalies.append("frame_drop")
 
         lost_ids = sorted(set(self._coin_ids_before) - visible_ids)
-
-        # Detect pocketed coins based on last known position near any pocket
-        pockets = pocket_centers(BOARD_VIEW_SIZE)
-        reach = pocket_radius(BOARD_VIEW_SIZE) * 2.5
-        pocketed_coins: List[str] = []
-        pocketed_details: List[Dict] = []
-        for tid in lost_ids:
-            last_pos = self._last_coin_positions.get(tid)
-            if last_pos is not None:
-                min_dist = min(distance(last_pos, p) for p in pockets)
-                if min_dist <= reach:
-                    raw_kind = self._coin_kinds.get(tid, "coin")
-                    clean_kind = str(raw_kind).lower().replace("coin_", "")
-                    pocketed_coins.append(clean_kind)
-                    pocketed_details.append({
-                        "track_id": tid,
-                        "kind": clean_kind,
-                        "last_pos": last_pos,
-                        "pocket_distance": round(min_dist, 1),
-                    })
+        candidate_pocket_ids = sorted((set(self._coin_ids_before) | self._coin_ids_seen) - visible_ids)
+        pocketed_coins, pocketed_details = self._detect_pocketed_coins(candidate_pocket_ids, coins)
 
         self.shot_count += 1
         completion_ts = datetime.now(timezone.utc).isoformat(timespec="seconds")

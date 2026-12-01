@@ -75,9 +75,18 @@ class ObjectTracker:
             for track in self._tracks.values():
                 if track.group != det.group:
                     continue
-                d = distance(track.position, det.center)
-                if d <= thresh:
-                    pairs.append((d, det_i, track.track_id))
+                d_curr = distance(track.position, det.center)
+                d_match = d_curr
+                eff_thresh = thresh
+                # For already-moving multi-frame tracks, predict next position using smoothed velocity
+                # so fast coins retain their track ID without weakening stationary cluster separation.
+                if det.group != "striker" and track.visible and track.hits >= 2 and track.speed >= 4.0:
+                    pred = (track.position[0] + track.velocity[0], track.position[1] + track.velocity[1])
+                    d_pred = distance(pred, det.center)
+                    d_match = min(d_curr, d_pred)
+                    eff_thresh = min(90.0, thresh + min(45.0, track.speed * 1.1))
+                if d_match <= eff_thresh:
+                    pairs.append((d_match, det_i, track.track_id))
         pairs.sort()
 
         used_dets, used_tracks = set(), set()

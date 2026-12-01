@@ -252,19 +252,7 @@ def classify_baseline_side_stable(
 
 
 def is_in_baseline_zone(point: Point, size: int = BOARD_VIEW_SIZE) -> bool:
-    """Is the striker centre inside a baseline band? (prototype approximation)"""
-    x, y = point
-    sides = [
-        (size - y, x / size),  # bottom edge
-        (y, x / size),         # top edge
-        (x, y / size),         # left edge
-        (size - x, y / size),  # right edge
-    ]
-    for edge_distance, lateral in sides:
-        ratio = edge_distance / size
-        if (
-            BASELINE_MIN_RATIO <= ratio <= BASELINE_MAX_RATIO
-            and BASELINE_LATERAL_MIN <= lateral <= BASELINE_LATERAL_MAX
-        ):
-            return True
-    return False
+    """Return True if the striker is inside Top (P2) or Bottom (P1) baseline, consistent with evaluate_striker_baseline."""
+    if point is None:
+        return False
+    return evaluate_striker_baseline(point, size).classification in ("player1", "player2")

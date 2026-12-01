@@ -102,11 +102,30 @@ def find_circle_candidates(
     return candidates
 
 
+def _roi_slice(
+    board_bgr: np.ndarray, center: Point, radius_scale: float, radius: float
+) -> Tuple[np.ndarray, Tuple[int, int]]:
+    """Slice a tight bounding ROI around `(center, radius * radius_scale)` to avoid full-frame cvtColor."""
+    h, w = board_bgr.shape[:2]
+    pad = int(math.ceil(radius * radius_scale)) + 2
+    cx, cy = int(round(center[0])), int(round(center[1]))
+    x0 = max(0, cx - pad)
+    y0 = max(0, cy - pad)
+    x1 = min(w, cx + pad + 1)
+    y1 = min(h, cy + pad + 1)
+    if x1 <= x0 or y1 <= y0:
+        return np.empty((0, 0, 3), dtype=board_bgr.dtype), (cx, cy)
+    return board_bgr[y0:y1, x0:x1], (cx - x0, cy - y0)
+
+
 def circle_color_stats(board_bgr: np.ndarray, center: Point, radius: float, shrink: float = 0.6) -> ColorStats:
     """HSV summary inside the circle (slightly shrunk)."""
-    hsv = cv2.cvtColor(board_bgr, cv2.COLOR_BGR2HSV)
+    roi, local_center = _roi_slice(board_bgr, center, shrink, radius)
+    if roi.size == 0:
+        return ColorStats(0.0, 0.0, 0.0, 0.0)
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     mask = np.zeros(hsv.shape[:2], np.uint8)
-    cv2.circle(mask, (int(round(center[0])), int(round(center[1]))), max(1, int(radius * shrink)), 255, -1)
+    cv2.circle(mask, local_center, max(1, int(radius * shrink)), 255, -1)
     pixels = hsv[mask > 0]
     if pixels.size == 0:
         return ColorStats(0.0, 0.0, 0.0, 0.0)
@@ -117,12 +136,12 @@ def circle_color_stats(board_bgr: np.ndarray, center: Point, radius: float, shri
 
 def sample_color_reference(board_bgr: np.ndarray, center: Point, radius: int = 6) -> Tuple[float, float, float]:
     """Read the median HSV colour around a user click on a coin/striker."""
-    hsv = cv2.cvtColor(board_bgr, cv2.COLOR_BGR2HSV)
     x, y = int(round(center[0])), int(round(center[1]))
-    patch = hsv[max(0, y - radius):y + radius + 1, max(0, x - radius):x + radius + 1]
+    patch = board_bgr[max(0, y - radius):y + radius + 1, max(0, x - radius):x + radius + 1]
     if patch.size == 0:
         return 0.0, 0.0, 0.0
-    pixels = patch.reshape(-1, 3)
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    pixels = hsv.reshape(-1, 3)
     return tuple(float(value) for value in np.median(pixels, axis=0))
 
 
@@ -138,11 +157,13 @@ def matches_color_reference(stats: ColorStats, reference: Tuple[float, float, fl
 def ring_color_stats(board_bgr: np.ndarray, center: Point, radius: float,
                      inner: float = 1.4, outer: float = 1.9) -> ColorStats:
     """HSV median of the ring AROUND a circle (the local background, e.g. the wooden board)."""
-    hsv = cv2.cvtColor(board_bgr, cv2.COLOR_BGR2HSV)
+    roi, local_center = _roi_slice(board_bgr, center, outer, radius)
+    if roi.size == 0:
+        return ColorStats(0.0, 0.0, 0.0, 0.0)
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     mask = np.zeros(hsv.shape[:2], np.uint8)
-    middle = (int(round(center[0])), int(round(center[1])))
-    cv2.circle(mask, middle, int(round(radius * outer)), 255, -1)
-    cv2.circle(mask, middle, int(round(radius * inner)), 0, -1)
+    cv2.circle(mask, local_center, int(round(radius * outer)), 255, -1)
+    cv2.circle(mask, local_center, int(round(radius * inner)), 0, -1)
     pixels = hsv[mask > 0]
     if pixels.size == 0:
         return ColorStats(0.0, 0.0, 0.0, 0.0)
@@ -152,13 +173,15 @@ def ring_color_stats(board_bgr: np.ndarray, center: Point, radius: float,
 
 def circle_contrast(board_bgr: np.ndarray, center: Point, radius: float) -> float:
     """Colour difference (Lab, roughly delta-E) between the inside of a circle and the ring around it."""
-    lab = cv2.cvtColor(board_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    roi, local_center = _roi_slice(board_bgr, center, 1.9, radius)
+    if roi.size == 0:
+        return 0.0
+    lab = cv2.cvtColor(roi, cv2.COLOR_BGR2LAB).astype(np.float32)
     inside = np.zeros(lab.shape[:2], np.uint8)
     ring = np.zeros_like(inside)
-    middle = (int(round(center[0])), int(round(center[1])))
-    cv2.circle(inside, middle, max(1, int(radius * 0.6)), 255, -1)
-    cv2.circle(ring, middle, int(round(radius * 1.9)), 255, -1)
-    cv2.circle(ring, middle, int(round(radius * 1.4)), 0, -1)
+    cv2.circle(inside, local_center, max(1, int(radius * 0.6)), 255, -1)
+    cv2.circle(ring, local_center, int(round(radius * 1.9)), 255, -1)
+    cv2.circle(ring, local_center, int(round(radius * 1.4)), 0, -1)
     if not inside.any() or not ring.any():
         return 0.0
     inner_mean = lab[inside > 0].mean(axis=0)

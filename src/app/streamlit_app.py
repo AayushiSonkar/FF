@@ -1800,12 +1800,13 @@ def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_
             _render_live_scoreboard_view(pipeline.game, pipeline, turn_holder, scoreboard_holder, ledger_holder, st.session_state.get("last_result"))
 
         _released = False
-        for _ in range(max_frames):
-            # --- Fast shot capture: drain up to 4 pending ring-buffer frames per Streamlit ---
-            # iteration so that rapid shots (multiple frames captured between UI redraws) are
-            # never silently skipped. Falls back to a single read_frame() for in-process cameras.
+        _prev_fsm_state = None
+        for iter_idx in range(max_frames):
+            t_iter_start = time.perf_counter()
+            # --- Fast shot capture: drain up to 12 pending ring-buffer frames chronologically ---
+            # so that fast shots are never lost between Streamlit UI redraws.
             if hasattr(manager, "read_pending_frames"):
-                frames_batch = manager.read_pending_frames(max_batch=4)
+                frames_batch = manager.read_pending_frames(max_batch=12)
                 if not frames_batch:
                     st_stat = getattr(manager, "last_frame_status", "READ_FAILED")
                     st_code = getattr(st_stat, "value", str(st_stat))
@@ -1822,6 +1823,7 @@ def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_
                     break
                 frames_batch = [single]
 
+            shot_completed_in_batch = False
             for frame in frames_batch:
                 st.session_state.latest_frame = frame
                 st.session_state.latest_frame_idx = getattr(st.session_state, "latest_frame_idx", 0) + 1
@@ -1831,6 +1833,7 @@ def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_
                 st.session_state.last_result = result
 
                 if result.shot is not None:
+                    shot_completed_in_batch = True
                     shot_owner = getattr(result.shot, "baseline_side", "unknown")
                     owner_name = (
                         pipeline.game.player1_name if shot_owner == "player1"
@@ -1840,19 +1843,27 @@ def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_
                     result_label = result.verdict.result if result.verdict else "Complete"
                     st.toast(f"🎯 Shot #{result.shot.shot_number} by {owner_name}: {result_label}")
 
-            # Update UI once per Streamlit iteration (after processing all batch frames)
+            elapsed = max(1e-3, time.perf_counter() - t_iter_start)
+            st.session_state.measured_fps = round(len(frames_batch) / elapsed, 1)
+
+            # Update primary visuals every iteration
             image_holder.image(result.annotated, channels="BGR", width=580)
             info_holder.markdown(_show_status(result))
             _render_live_header(pipeline.game, header_holder)
 
-            if turn_holder and scoreboard_holder and ledger_holder:
+            cur_fsm_state = getattr(result, "state", "READY")
+            state_changed = (cur_fsm_state != _prev_fsm_state)
+            _prev_fsm_state = cur_fsm_state
+
+            if (shot_completed_in_batch or state_changed or iter_idx % 3 == 0) and turn_holder and scoreboard_holder and ledger_holder:
                 _render_live_scoreboard_view(pipeline.game, pipeline, turn_holder, scoreboard_holder, ledger_holder, result)
 
-            if diag_holder is not None:
+            if diag_holder is not None and (shot_completed_in_batch or state_changed or iter_idx % 5 == 0):
                 _render_diagnostics_panel(result, pipeline.game, pipeline, diag_holder)
 
-            # 25 fps pacing – give the CPU a small break between frames
-            time.sleep(0.04)
+            # Adaptive pacing: never add artificial delay if processing already filled the frame budget
+            if elapsed < 0.025 and len(frames_batch) == 1:
+                time.sleep(0.015)
         else:
             if st.session_state.get("live_active", False):
                 # Continuous live streaming: safely recycle camera and continue
