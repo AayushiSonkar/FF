@@ -136,14 +136,9 @@ class FairStrikePipeline:
             self.turn_manager = turn_manager
             self.turn_manager.shot_number = max(self.turn_manager.shot_number, existing_shot_count)
         else:
-            self.turn_manager = TurnManager(
-                player1_id=getattr(game, "player1_id", "PL-001"),
-                player1_name=getattr(game, "player1_name", "Player 1"),
-                player2_id=getattr(game, "player2_id", "PL-002"),
-                player2_name=getattr(game, "player2_name", "Player 2"),
-                starting_player=getattr(game, "current_turn", "player1"),
-                player1_color=getattr(game, "player1_color", "black"),
-                player2_color=getattr(game, "player2_color", "white"),
+            self.turn_manager = TurnManager.from_game(
+                game,
+                require_queen_cover=getattr(game, "require_queen_cover", True),
             )
             self.turn_manager.shot_number = max(self.turn_manager.shot_number, existing_shot_count)
 
@@ -395,11 +390,14 @@ class FairStrikePipeline:
         new_turn = self.turn_manager.current_turn
         new_player_name = self.turn_manager.current_player_name
 
-        # Synchronize GameRecord state
+        # Synchronize authoritative GameRecord state
         self.game.score_player1 = self.turn_manager.score_player1
         self.game.score_player2 = self.turn_manager.score_player2
         self.game.current_turn = self.turn_manager.current_turn
         self.game.turn_history = [t.to_dict() for t in self.turn_manager.turn_history]
+        self.game.queen_status = self.turn_manager.queen_status
+        self.game.queen_claimer = self.turn_manager.queen_claimer
+        self.game.scoring_policy = getattr(self.turn_manager, "scoring_policy", "custom_prototype")
 
         if verdict.is_foul or verdict.is_needs_review:
             # For pre-shot placement violations (R002), save the actual shot-start snapshot
@@ -451,19 +449,28 @@ class FairStrikePipeline:
                 })
 
         fb_status = "local_only"
+        proc_status = "needs_review" if verdict.is_needs_review else "completed"
+        pocketed_coin_ids = [d.get("track_id") for d in shot.pocketed_coin_details if "track_id" in d]
+        pocketed_coin_colors = [str(c).lower().replace("coin_", "") for c in shot.pocketed_coins]
         shot_entry = {
             **shot.to_dict(),
             "shot_id": shot_id,
             "match_id": self.game.game_id,
             "game_id": self.game.game_id,
             "frame_id": self.frame_index,
+            "shooter_id": prev_player_id,
             "player_id": prev_player_id,
             "player_name": prev_player_name,
             "shot_owner": prev_turn,
             "shot_number": shot.shot_number,
             "start_timestamp": shot.start_timestamp or utc_now_iso(),
             "completion_timestamp": shot.completion_timestamp or utc_now_iso(),
+            "verdict": verdict.result,
             "result": verdict.result,
+            "processing_status": proc_status,
+            "scoring_policy": getattr(self.turn_manager, "scoring_policy", "custom_prototype"),
+            "queen_status": self.turn_manager.queen_status,
+            "queen_claimer": self.turn_manager.queen_claimer,
             "rule_id": verdict.primary_rule_id or "",
             "foul_reason": reason_msg,
             "foul_information": foul_info,
@@ -476,6 +483,8 @@ class FairStrikePipeline:
             "active_player_after": new_turn,
             "coin_positions_before": list(self._shot_start_coins_snapshot),
             "pocketed_coins": shot.pocketed_coins,
+            "pocketed_coin_ids": pocketed_coin_ids,
+            "pocketed_coin_colors": pocketed_coin_colors,
             "pocket_events": shot.pocketed_coin_details,
             "score_delta": turn_rec.score_delta,
             "retained_turn": turn_rec.retained_turn,
@@ -531,7 +540,11 @@ class FairStrikePipeline:
                 }
             )
         if prev_turn != new_turn:
-            switch_reason = "foul penalty" if verdict.is_foul else ("no coin pocketed" if not shot.pocketed_coins else "turn expired")
+            switch_reason = (
+                "foul penalty"
+                if verdict.is_foul
+                else ("no own coin pocketed" if not shot.pocketed_coins else "opponent coin / cover expired")
+            )
             self.log_event(
                 event_type="PLAYER_CHANGED",
                 message=f"Turn switched from {prev_player_name} to {new_player_name} ({switch_reason}).",
@@ -544,7 +557,7 @@ class FairStrikePipeline:
             )
 
         if self.firestore is not None and self.firestore.is_connected:
-            ok, fb_msg = self.firestore.upload_game(self.game)
+            ok, fb_msg = self.firestore.upload_game(self.game, sync_top_level=True)
             shot_entry["firebase_sync_status"] = "synced" if ok else f"failed: {fb_msg}"
         save_game(self.game, self.games_dir)
         return verdict, evidence_path

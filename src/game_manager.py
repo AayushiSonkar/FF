@@ -52,6 +52,10 @@ class GameRecord:
     finished_at: str = ""
     match_duration_seconds: int = 0
     turn_history: List[Dict] = field(default_factory=list)
+    scoring_policy: str = "custom_prototype"
+    queen_status: str = "on_board"
+    queen_claimer: Optional[str] = None
+    require_queen_cover: bool = True
 
     def add_shot(self, shot: Dict) -> None:
         if self.is_completed:
@@ -128,6 +132,10 @@ class GameRecord:
             "finished_at": self.finished_at,
             "match_duration_seconds": self.match_duration_seconds,
             "turn_history": self.turn_history,
+            "scoring_policy": self.scoring_policy,
+            "queen_status": self.queen_status,
+            "queen_claimer": self.queen_claimer,
+            "require_queen_cover": self.require_queen_cover,
         }
 
     @classmethod
@@ -153,6 +161,10 @@ class GameRecord:
             finished_at=data.get("finished_at", ""),
             match_duration_seconds=data.get("match_duration_seconds", 0),
             turn_history=list(data.get("turn_history", [])),
+            scoring_policy=data.get("scoring_policy", "custom_prototype"),
+            queen_status=data.get("queen_status", "on_board"),
+            queen_claimer=data.get("queen_claimer", None),
+            require_queen_cover=data.get("require_queen_cover", True),
         )
 
 

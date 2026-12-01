@@ -130,12 +130,23 @@ def detect_coins(
         if contrast < params.min_contrast:
             continue  # neither a clear outline nor a clear colour difference: probably a board marking
 
-        classified = classify_coin(circle_color_stats(board_bgr, cand.center, cand.radius), params,
-                                   ring_color_stats(board_bgr, cand.center, cand.radius))
+        color_stats = circle_color_stats(board_bgr, cand.center, cand.radius)
+        ring_stats = ring_color_stats(board_bgr, cand.center, cand.radius)
+        classified = classify_coin(color_stats, params, ring_stats)
         if classified is None:
             continue
 
         kind, color_score = classified
+
+        # Reject empty dark corner pocket holes framed by green corner brackets when
+        # board calibration corners are slightly wider/shifted.
+        if kind == KIND_COIN_BLACK and is_near_any(cand.center, pockets, pocket_radius(size) * 3.8):
+            if (
+                color_stats.value < 60.0
+                and 35.0 <= ring_stats.hue <= 90.0
+                and ring_stats.saturation >= 90.0
+            ):
+                continue
 
         cx, cy = cand.center
 

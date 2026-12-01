@@ -208,18 +208,11 @@ def need_pipeline() -> bool:
                     calib = None
         if calib is not None and st.session_state.get("game") is not None:
             game = st.session_state.game
-            tm = st.session_state.get("turn_manager")
-            if tm is None:
-                tm = TurnManager(
-                    player1_id=getattr(game, "player1_id", "PL-001"),
-                    player1_name=getattr(game, "player1_name", "Player 1"),
-                    player2_id=getattr(game, "player2_id", "PL-002"),
-                    player2_name=getattr(game, "player2_name", "Player 2"),
-                    starting_player=getattr(game, "current_turn", "player1"),
-                    player1_color=getattr(game, "player1_color", "black"),
-                    player2_color=getattr(game, "player2_color", "white"),
-                )
-                st.session_state.turn_manager = tm
+            tm = TurnManager.from_game(
+                game,
+                require_queen_cover=getattr(game, "require_queen_cover", True),
+            )
+            st.session_state.turn_manager = tm
             st.session_state.pipeline = FairStrikePipeline(
                 calib,
                 game,
@@ -628,6 +621,7 @@ def page_start_game() -> None:
                 starting_player=starting_player_key,
                 player1_color=p1_color_choice.lower(),
                 player2_color=p2_color_choice.lower(),
+                require_queen_cover=True,
             )
             st.session_state.last_result = None
 
@@ -982,18 +976,11 @@ def _apply_calibration(frame: np.ndarray, corners: list) -> None:
     save_image(board_view, board_calibrated_path(game.game_id))
     st.session_state.calibration = calibration
 
-    tm = st.session_state.get("turn_manager")
-    if tm is None:
-        tm = TurnManager(
-            player1_id=getattr(game, "player1_id", "PL-001"),
-            player1_name=getattr(game, "player1_name", "Player 1"),
-            player2_id=getattr(game, "player2_id", "PL-002"),
-            player2_name=getattr(game, "player2_name", "Player 2"),
-            starting_player=getattr(game, "current_turn", "player1"),
-            player1_color=getattr(game, "player1_color", "black"),
-            player2_color=getattr(game, "player2_color", "white"),
-        )
-        st.session_state.turn_manager = tm
+    tm = TurnManager.from_game(
+        game,
+        require_queen_cover=getattr(game, "require_queen_cover", True),
+    )
+    st.session_state.turn_manager = tm
 
     st.session_state.pipeline = FairStrikePipeline(
         calibration,
@@ -1431,6 +1418,16 @@ def _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder,
                 st.info(f"Striker not detected on board. Board dimensions: 600 × 600 px. Baseline classification: UNKNOWN. ({frame_idx_str})")
 
     with scoreboard_holder.container():
+        q_stat = getattr(game, "queen_status", "on_board")
+        q_claimer = getattr(game, "queen_claimer", None)
+        q_label = (
+            f"Pending Cover ({game.player1_name if q_claimer == 'player1' else game.player2_name})"
+            if q_stat == "pending_cover" and q_claimer
+            else ("Covered (+3)" if q_stat == "covered" else "On Board")
+        )
+        st.caption(
+            f"📏 **Custom Prototype Scoring:** Own Coin +1 | Opponent Coin 0 | Covered Queen +3 | Foul -1  ·  👑 Queen: **{q_label}**"
+        )
         p1_active = (game.current_turn == "player1")
         card_p1, card_p2 = st.columns(2)
         with card_p1:
@@ -1480,10 +1477,16 @@ def _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder,
                 st.warning(f"⚠️ **NEEDS UMPIRE REVIEW:** {review_m}. No points deducted, foul count unchanged.")
             else:
                 pockets = last_res.shot.pocketed_coins if last_res.shot else []
+                last_shot_rec = game.shots[-1] if game.shots else {}
+                last_delta = last_shot_rec.get("score_delta", 0)
+                last_retained = last_shot_rec.get("retained_turn", False)
                 if pockets:
-                    st.success(f"✅ **VALID SHOT — COIN POCKETED:** {', '.join(pockets).title()} | Points awarded & turn retained.")
+                    if last_retained:
+                        st.success(f"✅ **VALID SHOT — COIN POCKETED:** {', '.join(pockets).title()} | Delta: {last_delta:+d} | Turn retained.")
+                    else:
+                        st.info(f"✅ **VALID SHOT — OPPONENT COIN / UNCOVERED:** {', '.join(pockets).title()} | Score delta: {last_delta:+d} (no transfer) | Turn passed.")
                 else:
-                    st.info(f"✅ **VALID SHOT (No Coin Pocketed):** Turn handed over to opponent according to Carrom rules.")
+                    st.info("✅ **VALID SHOT (No Coin Pocketed):** Turn handed over to opponent according to Custom Prototype Scoring.")
 
             if last_res.evidence_path and Path(last_res.evidence_path).exists():
                 st.image(str(last_res.evidence_path), caption="Saved Foul Evidence Image", width=450)
@@ -2756,21 +2759,18 @@ def page_scoreboard_turn() -> None:
         game = fresh
         st.session_state.game = fresh
 
-    tm = st.session_state.get("turn_manager")
-    if tm is None:
-        tm = TurnManager(
-            player1_id=getattr(game, "player1_id", "PL-001"),
-            player1_name=getattr(game, "player1_name", "Player 1"),
-            player2_id=getattr(game, "player2_id", "PL-002"),
-            player2_name=getattr(game, "player2_name", "Player 2"),
-            starting_player=getattr(game, "current_turn", "player1"),
-            player1_color=getattr(game, "player1_color", "black"),
-            player2_color=getattr(game, "player2_color", "white"),
-        )
-        st.session_state.turn_manager = tm
+    tm = TurnManager.from_game(
+        game,
+        require_queen_cover=getattr(game, "require_queen_cover", True),
+    )
+    st.session_state.turn_manager = tm
 
     tm.score_player1 = game.score_player1
     tm.score_player2 = game.score_player2
+    st.caption(
+        f"📏 **Custom Prototype Scoring Policy:** Own Coin +1 | Opponent Coin 0 (no transfer) | "
+        f"Covered Queen +3 | Confirmed Foul -1  ·  👑 Queen Status: **{tm.queen_status.replace('_', ' ').title()}**"
+    )
 
     # Match timing & duration
     duration_str = "0m 0s"
