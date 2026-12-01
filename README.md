@@ -283,6 +283,6 @@ For comprehensive viva preparation, examiners' frequently asked questions (Top 1
 
 ## 👥 Authors & Acknowledgments
 
-- **Student / Developer:** Final-Year B.Tech Computer Science & Engineering Student
+- **Student / Developer:** Final-Year B.Tech Computer Science & Engineering Student(AAYUSHI SONKAR)
 - **Mentorship & Guidance:** Senior Computer Vision & Software Architecture Lead
 - **Project Repository:** D:\FairStrike_Final
