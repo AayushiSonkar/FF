@@ -7,9 +7,9 @@
   "email": "aayushi@fairstrike.local",
   "avatar": "🎯",
   "bio": "",
-  "matches_played": 8,
+  "matches_played": 9,
   "matches_won": 0,
-  "total_shots": 6,
+  "total_shots": 7,
   "total_fouls": 1,
   "total_points": 0,
   "match_ids": [
@@ -20,6 +20,7 @@
     "game_109",
     "game_110",
     "game_111",
-    "game_112"
+    "game_112",
+    "game_120"
   ]
 }
