@@ -43,7 +43,7 @@ Source = Union[int, str]
 WORKER_SCRIPT = Path(__file__).resolve()
 RESTART_PAUSE_SECONDS = 1.5       # a released camera is not restarted sooner than this
 HEARTBEAT_TIMEOUT_SECONDS = 20.0  # the child stops itself if the app stops touching the "alive" file
-RING_BUFFER_SIZE = 24             # rolling chronological frame buffer (~0.8-1.0s at 25-30fps) for fast shots
+RING_BUFFER_SIZE = 48             # rolling chronological frame buffer (~1.6-2.0s at 25-30fps) for fast shots
 HINT = (
     "Close other apps that may be using the camera (for example the Windows Camera app or a browser tab), "
     "make sure the phone camera app/client is connected and started, then try again."
@@ -102,6 +102,10 @@ class WorkerCamera:
         self.last_frame_status: FrameStatus = FrameStatus.CAMERA_FAULT
         self.last_frame_id: int = 0
         self.last_capture_timestamp: float = 0.0
+        self.frames_dropped: int = 0
+        self.queue_size: int = 0
+        self.camera_fps: float = 0.0
+        self._fps_timestamps: List[float] = []
         self._proc: Optional[subprocess.Popen] = None
         self._dir: Optional[Path] = None
         self._log = None
@@ -158,8 +162,16 @@ class WorkerCamera:
     def _record_valid_frame(self) -> None:
         self.frames_read += 1
         self.last_frame_id = self.frames_read
-        self.last_capture_timestamp = time.time()
+        now = time.time()
+        self.last_capture_timestamp = now
         self.last_frame_status = FrameStatus.OK
+        self._fps_timestamps.append(now)
+        if len(self._fps_timestamps) > 30:
+            self._fps_timestamps = self._fps_timestamps[-30:]
+        if len(self._fps_timestamps) >= 2:
+            span = self._fps_timestamps[-1] - self._fps_timestamps[0]
+            if span > 1e-4:
+                self.camera_fps = round((len(self._fps_timestamps) - 1) / span, 1)
 
     def _load_path(self, path: Path) -> Optional[np.ndarray]:
         try:
@@ -259,8 +271,15 @@ class WorkerCamera:
                 new_entries = [(seq, p) for seq, p in ring if seq > self._last_ring_seq]
                 if new_entries:
                     limit = max(1, max_batch)
-                    # Drain chronologically; only jump to most recent if buffer is nearly full
+                    # Measure unread queue depth & account for any sequence gap / buffer overflow
+                    expected_start = self._last_ring_seq + 1
+                    gap = max(0, new_entries[0][0] - expected_start)
+                    if gap > 0 and self._last_ring_seq > 0:
+                        self.frames_dropped += gap
+                    self.queue_size = len(new_entries)
                     if len(new_entries) >= RING_BUFFER_SIZE - 4:
+                        skipped = max(0, len(new_entries) - limit)
+                        self.frames_dropped += skipped
                         batch = new_entries[-limit:]
                     else:
                         batch = new_entries[:limit]

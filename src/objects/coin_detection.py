@@ -74,7 +74,7 @@ def classify_coin(stats: ColorStats, params: CoinParams = CoinParams(),
     if ring is not None:
         if stats.value <= ring.value - params.dark_drop:
             # Wood board surface check: warm hue, high saturation, and light wood value is the board surface, not a black coin
-            if stats.value > 150.0 and stats.hue < 30.0 and stats.saturation > 45.0:
+            if stats.value > 140.0 and stats.hue < 30.0 and stats.saturation >= 30.0:
                 pass
             else:
                 return KIND_COIN_BLACK, max(0.0, min(1.0, (ring.value - stats.value) / 80.0))
@@ -151,11 +151,15 @@ def detect_coins(
         cx, cy = cand.center
 
         # --- Centre rosette filter ---
-        # The printed rosette (flower at the centre of the board) has many circular features.
-        # Coins cannot sit at the board centre unless one really is there; in that case it
-        # will have high edge_support. Reject low-confidence detections near the rosette.
-        if distance(cand.center, board_centre) < centre_limit:
+        # The printed rosette (flower + outer petal ring at the centre of the board) has
+        # circular features out to ~14.5% of board width. Reject low-contrast detections inside
+        # the inner core and warm-wood petal look-alikes across the full rosette ring.
+        center_dist = distance(cand.center, board_centre)
+        if center_dist < centre_limit:
             if cand.edge_support < 0.60 or contrast < 18.0:
+                continue
+        elif center_dist < size * 0.145:
+            if contrast < 15.0 and color_stats.hue < 25.0 and color_stats.saturation > 28.0:
                 continue
 
         # --- Outer decorative strip filter ---
@@ -164,6 +168,11 @@ def detect_coins(
         inside_x = edge_margin <= cx <= size - edge_margin
         inside_y = edge_margin <= cy <= size - edge_margin
         if not (inside_x and inside_y):
+            continue
+
+        # Reject weak low-contrast border ghosts near pockets and rail seams.
+        edge_dist = min(cx, cy, size - cx, size - cy)
+        if edge_dist < size * 0.09 and contrast < 12.5 and cand.edge_support < 0.60:
             continue
 
         # --- Queen-specific extra gate ---

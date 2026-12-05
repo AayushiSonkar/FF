@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from src.objects.detection_common import Detection, Point, distance
 
@@ -67,6 +67,13 @@ class ObjectTracker:
         self._tracks.clear()
         self._next_id = 1
 
+    def purge_missed_tracks(self, group: Optional[str] = None) -> None:
+        """Drop vanished tracks (missed > 0) so dead objects from a finished shot never linger."""
+        for track_id in list(self._tracks):
+            track = self._tracks[track_id]
+            if track.missed > 0 and (group is None or track.group == group):
+                del self._tracks[track_id]
+
     def update(self, detections: Sequence[Detection], frame_index: int) -> List[Track]:
         """Update tracks using the detections of a new frame."""
         pairs = []
@@ -78,13 +85,17 @@ class ObjectTracker:
                 d_curr = distance(track.position, det.center)
                 d_match = d_curr
                 eff_thresh = thresh
-                # For already-moving multi-frame tracks, predict next position using smoothed velocity
-                # so fast coins retain their track ID without weakening stationary cluster separation.
-                if det.group != "striker" and track.visible and track.hits >= 2 and track.speed >= 4.0:
-                    pred = (track.position[0] + track.velocity[0], track.position[1] + track.velocity[1])
+                # For already-moving tracks (including 1-2 frame brief occlusion/blur),
+                # predict next position using smoothed velocity so fast coins retain identity.
+                if det.group != "striker" and track.missed <= 2 and track.hits >= 1 and track.speed >= 3.0:
+                    steps = 1 + track.missed
+                    pred = (
+                        track.position[0] + track.velocity[0] * steps,
+                        track.position[1] + track.velocity[1] * steps,
+                    )
                     d_pred = distance(pred, det.center)
                     d_match = min(d_curr, d_pred)
-                    eff_thresh = min(90.0, thresh + min(45.0, track.speed * 1.1))
+                    eff_thresh = min(95.0, thresh + min(50.0, track.speed * 1.15 * steps))
                 if d_match <= eff_thresh:
                     pairs.append((d_match, det_i, track.track_id))
         pairs.sort()
@@ -105,7 +116,10 @@ class ObjectTracker:
             track = self._tracks[track_id]
             if track_id not in used_tracks and track.last_seen != frame_index:
                 track.missed += 1
-                track.velocity = (0.0, 0.0)
+                if track.missed <= 2:
+                    track.velocity = (track.velocity[0] * 0.7, track.velocity[1] * 0.7)
+                else:
+                    track.velocity = (0.0, 0.0)
                 if track.missed > self.max_missed:
                     del self._tracks[track_id]
         return self.tracks

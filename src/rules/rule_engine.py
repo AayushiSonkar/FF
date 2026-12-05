@@ -53,6 +53,8 @@ class Verdict:
 
     result: str
     outcomes: List[RuleOutcome] = field(default_factory=list)
+    confidence: float = 1.0
+    reason: str = ""
 
     @property
     def violations(self) -> List[RuleOutcome]:
@@ -131,8 +133,27 @@ class StrikerPocketedRule(_BaseRule):
         nearest = _nearest_pocket_distance(shot.striker_end, context.board_size)
         facts["nearest_pocket_distance_px"] = round(nearest, 1)
 
-        # Disappearance far from any pocket is not a pocketing event
-        if nearest > pocket_radius(context.board_size) * POCKET_REACH:
+        # Also check projected trajectory into a pocket for fast shots where the final
+        # visible frame before entering pocket exclusion (> pocket_radius*1.5) was 68..125px away.
+        pr = pocket_radius(context.board_size)
+        vel = getattr(shot, "striker_end_velocity", (0.0, 0.0)) or (0.0, 0.0)
+        vel_mag = (float(vel[0]) ** 2 + float(vel[1]) ** 2) ** 0.5
+        traj_into_pocket = False
+        if vel_mag >= 4.0 and nearest <= pr * 4.5:
+            pockets = pocket_centers(context.board_size)
+            sx, sy = float(shot.striker_end[0]), float(shot.striker_end[1])
+            vx, vy = float(vel[0]), float(vel[1])
+            best_proj = min(
+                distance((sx + vx * t, sy + vy * t), p)
+                for p in pockets
+                for t in (0.5, 1.0, 1.5, 2.0)
+            )
+            if best_proj <= pr * 1.9:
+                traj_into_pocket = True
+                facts["projected_pocket_distance_px"] = round(best_proj, 1)
+
+        # Disappearance far from any pocket (without inward trajectory) is not a pocketing event
+        if nearest > pr * POCKET_REACH and not traj_into_pocket:
             return self._outcome(
                 STATUS_NOT_EVALUATED,
                 "The striker is not visible but not near a pocket (possible occlusion or detection loss).",
@@ -323,8 +344,17 @@ class RuleEngine:
 
     def evaluate(self, context: RuleContext) -> Verdict:
         outcomes = [rule.check(context) for rule in self.rules]
+        base_conf = float(getattr(context.shot, "evidence_confidence", 1.0))
         if any(o.status == STATUS_FOUL for o in outcomes):
-            return Verdict(RESULT_FOUL, outcomes)
+            first = next(o for o in outcomes if o.status == STATUS_FOUL)
+            return Verdict(RESULT_FOUL, outcomes, confidence=base_conf, reason=first.message)
         if any(o.status == STATUS_NEEDS_REVIEW for o in outcomes):
-            return Verdict(RESULT_NEEDS_REVIEW, outcomes)
-        return Verdict(RESULT_VALID, outcomes)
+            first = next(o for o in outcomes if o.status == STATUS_NEEDS_REVIEW)
+            return Verdict(RESULT_NEEDS_REVIEW, outcomes, confidence=min(base_conf, 0.65), reason=first.message)
+        pockets = getattr(context.shot, "pocketed_coins", []) or []
+        summary = (
+            f"Legal shot with pocketed coin(s): {', '.join(pockets)}."
+            if pockets
+            else "Legal shot with no foul violations (clean miss / positional shot)."
+        )
+        return Verdict(RESULT_VALID, outcomes, confidence=base_conf, reason=summary)

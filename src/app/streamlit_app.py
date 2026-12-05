@@ -1636,15 +1636,17 @@ def _render_diagnostics_panel(result, game, pipeline, holder) -> None:
                 rows.append(("8. Shot Owner", badge("PASS"), owner_name,
                               f"Locked from shot #{shot.shot_number} (baseline_side={shot.baseline_side})"))
             elif fsm in ("STRIKER_MOVING", "OBJECTS_MOVING"):
-                locked_owner = getattr(getattr(pipeline, "shot_detector", None), "_shot_baseline_side", baseline_side)
+                locked_owner = getattr(result, "locked_shot_owner", None) or getattr(
+                    getattr(pipeline, "shot_detector", None), "_shot_baseline_side", baseline_side
+                )
                 if locked_owner in ("player1", "player2"):
                     owner_name = (game.player1_name if locked_owner == "player1" else game.player2_name)
                     rows.append(("8. Shot Owner", badge("PASS"), f"{owner_name} (shot in progress)",
-                                  f"Locked from {locked_owner} baseline"))
+                                  f"Locked at start ({locked_owner})"))
                 else:
                     active_name = game.player1_name if game.current_turn == "player1" else game.player2_name
                     rows.append(("8. Shot Owner", badge("PASS"), f"{active_name} (shot in progress)",
-                                  f"Active turn: {game.current_turn}"))
+                                  f"Active turn locked: {game.current_turn}"))
             elif striker and baseline_side in ("player1", "player2"):
                 owner_name = (game.player1_name if baseline_side == "player1" else game.player2_name)
                 rows.append(("8. Shot Owner", badge("WAITING"), f"{owner_name} (pre-shot placement)",
@@ -1762,6 +1764,20 @@ def _render_diagnostics_panel(result, game, pipeline, holder) -> None:
         last_save_msg = f"Last event: {last_save['event_type']} shot#{last_save.get('details', {}).get('shot_number', '?')}" if last_save else "No events yet"
         rows.append(("14. Firebase Save", fb_badge, fb_status, last_save_msg))
 
+        # 15. Live Latency & Frame Queue
+        lm = pipeline.latency_metrics() if hasattr(pipeline, "latency_metrics") else {}
+        cam_fps = st.session_state.get("camera_fps", 0.0)
+        proc_fps = lm.get("processing_fps", st.session_state.get("measured_fps", 0.0))
+        q_size = st.session_state.get("camera_queue_size", 0)
+        dropped = st.session_state.get("camera_frames_dropped", 0)
+        shot_ms = lm.get("avg_shot_eval_latency_ms", 0.0)
+        rows.append((
+            "15. Latency & Queue",
+            badge("PASS") if dropped == 0 else badge("NEEDS_REVIEW"),
+            f"Cam {cam_fps:.1f} FPS | Proc {proc_fps:.1f} FPS | Queue {q_size}",
+            f"Dropped={dropped}, EvalLatency={shot_ms:.1f}ms, LastFrame={lm.get('last_process_ms', 0.0):.1f}ms",
+        ))
+
         # Render as a styled table
         import pandas as _pd
         df = _pd.DataFrame(rows, columns=["Pipeline Stage", "Status", "Value", "Detail"])
@@ -1809,7 +1825,7 @@ def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_
             # --- Fast shot capture: drain up to 12 pending ring-buffer frames chronologically ---
             # so that fast shots are never lost between Streamlit UI redraws.
             if hasattr(manager, "read_pending_frames"):
-                frames_batch = manager.read_pending_frames(max_batch=12)
+                frames_batch = manager.read_pending_frames(max_batch=16)
                 if not frames_batch:
                     st_stat = getattr(manager, "last_frame_status", "READ_FAILED")
                     st_code = getattr(st_stat, "value", str(st_stat))
@@ -1826,6 +1842,10 @@ def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_
                     break
                 frames_batch = [single]
 
+            st.session_state.camera_queue_size = getattr(manager, "queue_size", len(frames_batch))
+            st.session_state.camera_frames_dropped = getattr(manager, "frames_dropped", 0)
+            st.session_state.camera_fps = getattr(manager, "camera_fps", 0.0)
+
             shot_completed_in_batch = False
             for frame in frames_batch:
                 st.session_state.latest_frame = frame
@@ -1841,10 +1861,14 @@ def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_
                     owner_name = (
                         pipeline.game.player1_name if shot_owner == "player1"
                         else pipeline.game.player2_name if shot_owner == "player2"
-                        else "Unknown"
+                        else pipeline.game.current_player_name
                     )
                     result_label = result.verdict.result if result.verdict else "Complete"
                     st.toast(f"🎯 Shot #{result.shot.shot_number} by {owner_name}: {result_label}")
+                    # Immediate UI sync on shot completion before remaining frames finish
+                    _render_live_header(pipeline.game, header_holder)
+                    if turn_holder and scoreboard_holder and ledger_holder:
+                        _render_live_scoreboard_view(pipeline.game, pipeline, turn_holder, scoreboard_holder, ledger_holder, result)
 
             elapsed = max(1e-3, time.perf_counter() - t_iter_start)
             st.session_state.measured_fps = round(len(frames_batch) / elapsed, 1)
@@ -2047,7 +2071,7 @@ def page_live_detection() -> None:
             st.session_state.confirm_live_end = False
             st.rerun()
 
-    max_frames = st.slider("Continuous frames budget", 50, 1800, 600, key="slider_live_budget")
+    max_frames = st.slider("Continuous frames budget", 50, 2400, 1500, key="slider_live_budget")
 
     info_holder = st.empty()
     status_holder = st.empty()
