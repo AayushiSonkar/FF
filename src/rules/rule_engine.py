@@ -15,11 +15,13 @@ from src.shot.shot_detector import ShotInfo
 STATUS_PASS = "PASS"
 STATUS_FOUL = "FOUL"
 STATUS_NEEDS_REVIEW = "NEEDS_REVIEW"
+STATUS_UNKNOWN = "UNKNOWN"
 STATUS_NOT_EVALUATED = "NOT_EVALUATED"
 
 RESULT_VALID = "VALID"
 RESULT_FOUL = "FOUL"
 RESULT_NEEDS_REVIEW = "NEEDS_REVIEW"
+RESULT_UNKNOWN = "UNKNOWN"
 
 EDGE_MARGIN_RATIO = 0.06  # "near the board edge" = within 6% of the board size
 # The detector stops seeing an object once it is inside 1.5 x pocket radius of a pocket, so the LAST position at which a
@@ -78,7 +80,11 @@ class Verdict:
 
     @property
     def is_needs_review(self) -> bool:
-        return self.result == RESULT_NEEDS_REVIEW
+        return self.result in (RESULT_NEEDS_REVIEW, RESULT_UNKNOWN)
+
+    @property
+    def is_unknown(self) -> bool:
+        return self.result in (RESULT_UNKNOWN, RESULT_NEEDS_REVIEW)
 
 
 class Rule(Protocol):
@@ -351,10 +357,27 @@ class RuleEngine:
         if any(o.status == STATUS_NEEDS_REVIEW for o in outcomes):
             first = next(o for o in outcomes if o.status == STATUS_NEEDS_REVIEW)
             return Verdict(RESULT_NEEDS_REVIEW, outcomes, confidence=min(base_conf, 0.65), reason=first.message)
-        pockets = getattr(context.shot, "pocketed_coins", []) or []
+
+        # Evidence integrity gate ("No Coin Pocketed" / VALID must be supported by before/after coin counts):
+        shot = context.shot
+        pockets = getattr(shot, "pocketed_coins", []) or []
+        coins_before = int(getattr(shot, "coins_before", 0) or 0)
+        coins_after = int(getattr(shot, "coins_after", 0) or 0)
+        lost_ids = getattr(shot, "lost_coin_ids", []) or []
+        if (
+            coins_before > 0
+            and len(lost_ids) > len(pockets)
+            and (coins_before - coins_after) > (len(pockets) + 1)
+        ):
+            reason = (
+                f"Not enough evidence: {coins_before - coins_after} coin(s) vanished "
+                f"(before={coins_before}, after={coins_after}, pocketed={len(pockets)})."
+            )
+            return Verdict(RESULT_UNKNOWN, outcomes, confidence=0.35, reason=reason)
+
         summary = (
-            f"Legal shot with pocketed coin(s): {', '.join(pockets)}."
+            f"Legal shot with verified pocketed coin(s): {', '.join(pockets)}."
             if pockets
-            else "Legal shot with no foul violations (clean miss / positional shot)."
+            else "Legal shot with no coin pocketed (verified before/after board counts)."
         )
         return Verdict(RESULT_VALID, outcomes, confidence=base_conf, reason=summary)

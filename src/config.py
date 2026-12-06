@@ -1,15 +1,3 @@
-"""
-FairStrike - config.py
-Project ki saari basic settings ek jagah.
-
-Is file ka kaam:
-- Project ke folder paths dena
-- .env se settings padhna (camera, Firebase)
-- Game folder / file paths dena
-
-Ye file Firebase se connect NAHI karti aur camera NAHI kholti.
-"""
-
 import os
 from pathlib import Path
 from typing import Optional

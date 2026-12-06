@@ -32,7 +32,7 @@ class ValidationResult:
 # Colour thresholds for carrom board surface (HSV, OpenCV scale)
 # Wood:        hue 5-35, saturation 20-200, value 90-230
 # Digital board surface on a screen: similar hue, slightly different saturation
-_WOOD_LOWER = np.array([3,  10, 70],  np.uint8)
+_WOOD_LOWER = np.array([3,  25, 70],  np.uint8)
 _WOOD_UPPER = np.array([40, 230, 240], np.uint8)
 
 # A green felt / baize board has hue 35-85.  Accept that as well.
@@ -49,6 +49,12 @@ def _wood_fraction(hsv: np.ndarray) -> float:
     felt = cv2.inRange(hsv, _FELT_LOWER, _FELT_UPPER)
     board_pixels = cv2.bitwise_or(wood, felt)
     return float(board_pixels.sum()) / (255.0 * hsv.shape[0] * hsv.shape[1])
+
+
+def _pure_wood_fraction(hsv: np.ndarray) -> float:
+    """Fraction of pixels matching classic wood board tones (excluding bright green UI chrome)."""
+    wood = cv2.inRange(hsv, _WOOD_LOWER, _WOOD_UPPER)
+    return float(wood.sum()) / (255.0 * hsv.shape[0] * hsv.shape[1])
 
 
 def _pocket_darkness_ok(gray: np.ndarray, size: int) -> bool:
@@ -102,6 +108,7 @@ def validate_board_view(board_bgr: np.ndarray) -> ValidationResult:
         return ValidationResult(False, 0.0, "Board view is overexposed or blank white.")
 
     wood = _wood_fraction(hsv)
+    pure_wood = _pure_wood_fraction(hsv)
     if wood < MIN_BOARD_COVERAGE:
         return ValidationResult(
             False,
@@ -114,13 +121,8 @@ def validate_board_view(board_bgr: np.ndarray) -> ValidationResult:
     pocket_ok = _pocket_darkness_ok(gray, size)
     confidence = round(min(1.0, wood * (0.80 + 0.10 * (1.0 if pocket_ok else 0.5) + 0.10 * min(1.0, gray_std / 30.0))), 3)
 
-    # Valid board requires:
-    # 1. Surface coverage >= MIN_BOARD_COVERAGE (35%)
-    # 2. Structural evidence:
-    #    - Dark corner pockets (pocket_ok), OR
-    #    - Marked board surface with lines/artwork (wood >= 45% and gray_std >= 18.0), OR
-    #    - Pure synthetic board (wood >= 95%)
-    has_structure = pocket_ok or (wood >= 0.45 and gray_std >= 18.0) or wood >= 0.95
+    # Valid board requires structural pocket evidence OR full synthetic wooden surface (>=90% wood)
+    has_structure = pocket_ok or pure_wood >= 0.90
     if not has_structure:
         return ValidationResult(
             False,

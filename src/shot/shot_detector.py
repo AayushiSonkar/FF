@@ -349,8 +349,10 @@ class ShotDetector:
             and distance(self._last_coin_positions[tid], self._coin_start_positions[tid]) > 10.0
             for tid in self._moved_coins
         )
+        # Require real striker involvement even when a coin moved (>10px): a stationary striker
+        # jittering <10px cannot trigger a phantom shot from a single noisy coin offset.
         is_real_shot = (
-            real_coin_displaced
+            (real_coin_displaced and self._max_striker_disp >= 10.0)
             or self._max_striker_disp >= 22.0
             or (self._max_striker_speed >= 7.0 and self._max_striker_disp >= 16.0)
             or (striker_gone and self._max_striker_speed >= 5.0 and self._max_striker_disp >= 16.0)

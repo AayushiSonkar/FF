@@ -189,9 +189,9 @@ class TurnManager:
                 self.queen_status = "on_board"
                 self.queen_claimer = None
         elif is_needs_review:
-            # Uncertain / insufficient evidence: no foul penalty, no foul count increment
+            # Uncertain / UNKNOWN outcome: keep score unchanged AND retain current turn until confirmed
             score_gain = 0
-            retained = False
+            retained = True
         else:
             # Evaluate persistent queen cover across shots if strict mode enabled
             if self.require_queen_cover and self.queen_status == "pending_cover" and self.queen_claimer == self.current_turn:
@@ -254,13 +254,8 @@ class TurnManager:
                     # Opponent-colour coin pocketed -> NO score transfer, NO subtraction
                     pass
                 else:
-                    # Generic / unattributed coin fallback -> shooter +1
-                    if self.current_turn == "player1":
-                        self.score_player1 += 1
-                    else:
-                        self.score_player2 += 1
-                    score_gain += 1
-                    own_pocketed = True
+                    # Unattributed / unverified coin label -> do not award arbitrary score
+                    pass
 
             # Determine if active player retains turn
             retained = own_pocketed

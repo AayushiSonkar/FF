@@ -62,6 +62,7 @@ class FrameResult:
     frame_timestamp: str = ""
     processing_ms: float = 0.0
     locked_shot_owner: Optional[str] = None
+    ui_state: str = "NO_SHOT"  # NO_SHOT, IN_PROGRESS, VALID, FOUL, UNKNOWN
 
     @property
     def striker_detected(self) -> bool:
@@ -141,6 +142,7 @@ class FairStrikePipeline:
         self._frame_times_ms: List[float] = []
         self._shot_eval_latencies_ms: List[float] = []
         self._last_process_ms: float = 0.0
+        self.last_completed_shot_result: Optional[FrameResult] = None
 
         if turn_manager is not None:
             self.turn_manager = turn_manager
@@ -233,6 +235,7 @@ class FairStrikePipeline:
                 board_validation_message=val.message,
                 live_state=LiveUmpireState.BOARD_NOT_DETECTED,
                 live_message=f"Board not detected – waiting for board ({val.message}).",
+                ui_state="UNKNOWN" if self.game.shots else "NO_SHOT",
             )
 
         striker_result = detect_striker(
@@ -392,7 +395,27 @@ class FairStrikePipeline:
         if len(self._frame_times_ms) > 60:
             self._frame_times_ms = self._frame_times_ms[-60:]
 
-        return FrameResult(
+        if shot is not None and verdict is not None:
+            if verdict.is_foul:
+                ui_state = "FOUL"
+            elif verdict.is_unknown:
+                ui_state = "UNKNOWN"
+            else:
+                ui_state = "VALID"
+        elif self.shot_detector.state in (ShotState.STRIKER_MOVING, ShotState.OBJECTS_MOVING):
+            ui_state = "IN_PROGRESS"
+        elif self.last_completed_shot_result is not None and self.last_completed_shot_result.verdict is not None:
+            last_v = self.last_completed_shot_result.verdict
+            ui_state = "FOUL" if last_v.is_foul else ("UNKNOWN" if last_v.is_unknown else "VALID")
+        elif self.game.shots:
+            last_raw = str(self.game.shots[-1].get("verdict") or self.game.shots[-1].get("result") or "UNKNOWN")
+            ui_state = "UNKNOWN" if last_raw in ("UNKNOWN", "NEEDS_REVIEW") else (
+                "FOUL" if last_raw == "FOUL" else "VALID"
+            )
+        else:
+            ui_state = "NO_SHOT"
+
+        frame_res = FrameResult(
             index, board, annotated, striker, coins, tracks,
             self.shot_detector.state.value, shot, verdict, evidence_path,
             striker_baseline_side=live_side,
@@ -404,7 +427,11 @@ class FairStrikePipeline:
             frame_timestamp=utc_now_iso(),
             processing_ms=round(proc_ms, 2),
             locked_shot_owner=self._locked_shot_owner,
+            ui_state=ui_state,
         )
+        if shot is not None and verdict is not None:
+            self.last_completed_shot_result = frame_res
+        return frame_res
 
     def _record_shot(self, board, detections, shot: ShotInfo, verdict: Verdict) -> Tuple[Verdict, Optional[Path]]:
         # Idempotency guard: prevent duplicate scoring if a shot number is submitted twice.
@@ -561,7 +588,12 @@ class FairStrikePipeline:
                 })
 
         fb_status = "local_only"
-        proc_status = "needs_review" if verdict.is_needs_review else "completed"
+        if verdict.result == "UNKNOWN":
+            proc_status = "unknown_needs_confirmation"
+        elif verdict.is_needs_review:
+            proc_status = "needs_review"
+        else:
+            proc_status = "completed"
         pocketed_coin_ids = [d.get("track_id") for d in shot.pocketed_coin_details if "track_id" in d]
         pocketed_coin_colors = [str(c).lower().replace("coin_", "") for c in shot.pocketed_coins]
         shot_entry = {
@@ -574,6 +606,8 @@ class FairStrikePipeline:
             "player_id": prev_player_id,
             "player_name": prev_player_name,
             "shot_owner": prev_turn,
+            "entry_source": "AUTO",
+            "manual_override": False,
             "shot_number": shot.shot_number,
             "start_timestamp": shot.start_timestamp or utc_now_iso(),
             "completion_timestamp": shot.completion_timestamp or utc_now_iso(),
@@ -690,6 +724,173 @@ class FairStrikePipeline:
             shot_entry["firebase_sync_status"] = "synced" if ok else f"failed: {fb_msg}"
         save_game(self.game, self.games_dir)
         return verdict, evidence_path
+
+    def apply_manual_referee_confirmation(
+        self, decision: str, pocketed_color: Optional[str] = None
+    ) -> Tuple[bool, str]:
+        """Manually resolve an UNKNOWN shot (or enter a manual referee decision).
+
+        `decision`: 'VALID' (no coin pocketed), 'FOUL', or 'POCKET' (credits `pocketed_color` or active coin).
+        All manually confirmed records are explicitly tagged with `entry_source='MANUAL'` and
+        `manual_override=True`.
+        """
+        if self.game.is_completed:
+            return False, "Match is already completed."
+        action = str(decision or "").strip().upper()
+        if action not in ("VALID", "FOUL", "POCKET"):
+            return False, f"Unsupported referee decision: {decision}"
+
+        # Replace latest pending UNKNOWN / NEEDS_REVIEW shot in-place so counters never double-count.
+        pending_idx = None
+        for idx in range(len(self.game.shots) - 1, -1, -1):
+            s = self.game.shots[idx]
+            if str(s.get("verdict") or s.get("result") or "") in ("UNKNOWN", "NEEDS_REVIEW") and not s.get("manual_override"):
+                pending_idx = idx
+                break
+
+        if pending_idx is not None:
+            shot_num = int(self.game.shots[pending_idx].get("shot_number", pending_idx + 1))
+            base_entry = dict(self.game.shots[pending_idx])
+            # Undo neutral turn record at end of turn_history if it matches shot_num
+            self.turn_manager.turn_history = [
+                t for t in self.turn_manager.turn_history if t.shot_number != shot_num
+            ]
+            # Decrement provisional shot counter on active shooter before re-recording cleanly
+            if base_entry.get("player") == "player1" and self.turn_manager.shots_player1 > 0:
+                self.turn_manager.shots_player1 -= 1
+            elif base_entry.get("player") == "player2" and self.turn_manager.shots_player2 > 0:
+                self.turn_manager.shots_player2 -= 1
+        else:
+            shot_num = max([int(s.get("shot_number", 0)) for s in self.game.shots], default=0) + 1
+            self.shot_detector.shot_count = max(self.shot_detector.shot_count, shot_num)
+            self._recorded_shot_numbers.add(shot_num)
+            base_entry = {
+                "shot_number": shot_num,
+                "shot_id": f"shot_{shot_num:03d}",
+                "status": "complete",
+                "start_frame": self.frame_index,
+                "end_frame": self.frame_index,
+                "striker_start": None,
+                "striker_end": None,
+                "striker_visible_at_end": False,
+                "max_striker_speed": 0.0,
+                "moved_coin_ids": [],
+                "lost_coin_ids": [],
+                "coins_before": 0,
+                "coins_after": 0,
+                "anomalies": [],
+                "baseline_side": self.turn_manager.current_turn,
+                "start_timestamp": utc_now_iso(),
+                "completion_timestamp": utc_now_iso(),
+                "duration_frames": 0,
+            }
+
+        prev_turn = self.turn_manager.current_turn
+        prev_player_name = self.turn_manager.current_player_name
+        prev_player_id = self.turn_manager.current_player_id
+        score_before_p1 = self.turn_manager.score_player1
+        score_before_p2 = self.turn_manager.score_player2
+
+        active_color = (
+            self.turn_manager.player1_color if prev_turn == "player1" else self.turn_manager.player2_color
+        )
+        pockets: List[str] = []
+        is_foul = False
+        foul_reason = ""
+        if action == "FOUL":
+            is_foul = True
+            foul_reason = "MANUAL referee confirmation: foul penalty applied."
+            verdict_str = "FOUL"
+            reason_msg = foul_reason
+        elif action == "POCKET":
+            chosen = str(pocketed_color or active_color).lower().replace("coin_", "")
+            pockets = [chosen]
+            verdict_str = "VALID"
+            reason_msg = f"MANUAL referee confirmation: {chosen} coin pocketed."
+        else:
+            verdict_str = "VALID"
+            reason_msg = "MANUAL referee confirmation: valid shot (no coin pocketed)."
+
+        turn_rec = self.turn_manager.record_shot_outcome(
+            shot_number=shot_num,
+            is_foul=is_foul,
+            foul_reason=foul_reason,
+            pocketed_coins=pockets,
+            is_needs_review=False,
+            umpire_notes=reason_msg,
+        )
+        new_turn = self.turn_manager.current_turn
+
+        self.game.score_player1 = self.turn_manager.score_player1
+        self.game.score_player2 = self.turn_manager.score_player2
+        self.game.current_turn = new_turn
+        self.game.turn_history = [t.to_dict() for t in self.turn_manager.turn_history]
+        self.game.queen_status = self.turn_manager.queen_status
+        self.game.queen_claimer = self.turn_manager.queen_claimer
+
+        shot_id = base_entry.get("shot_id") or f"shot_{shot_num:03d}"
+        if is_foul:
+            self.game.add_foul({
+                "game_id": self.game.game_id,
+                "shot_id": shot_id,
+                "shot_number": shot_num,
+                "result": "FOUL",
+                "rule_id": "MANUAL",
+                "rule_name": "MANUAL Referee Foul",
+                "message": reason_msg,
+                "entry_source": "MANUAL",
+                "manual_override": True,
+                "evidence_path": base_entry.get("evidence_path", ""),
+                "timestamp": utc_now_iso(),
+                "player": prev_turn,
+                "player_id": prev_player_id,
+                "player_name": prev_player_name,
+                "turn": prev_turn,
+            })
+
+        base_entry.update({
+            "shot_id": shot_id,
+            "match_id": self.game.game_id,
+            "game_id": self.game.game_id,
+            "shooter_id": prev_player_id,
+            "player_id": prev_player_id,
+            "player_name": prev_player_name,
+            "shot_owner": prev_turn,
+            "entry_source": "MANUAL",
+            "manual_override": True,
+            "verdict": verdict_str,
+            "result": verdict_str,
+            "verdict_reason": reason_msg,
+            "evidence_confidence": 1.0,
+            "processing_status": "manual_confirmed",
+            "rule_id": "MANUAL" if is_foul else "",
+            "foul_reason": foul_reason,
+            "player": prev_turn,
+            "turn": prev_turn,
+            "active_player_before": prev_turn,
+            "active_player_after": new_turn,
+            "pocketed_coins": pockets,
+            "pocketed_coin_colors": pockets,
+            "score_delta": turn_rec.score_delta,
+            "retained_turn": turn_rec.retained_turn,
+            "score_before_player1": score_before_p1,
+            "score_before_player2": score_before_p2,
+            "score_player1": self.game.score_player1,
+            "score_player2": self.game.score_player2,
+            "timestamp": utc_now_iso(),
+        })
+        self.game.add_shot(base_entry)
+        self.last_completed_shot_result = None
+        self.log_event(
+            event_type="MANUAL_REFEREE_DECISION",
+            message=f"{reason_msg} (Shot #{shot_num}, Player={prev_player_name}, Delta={turn_rec.score_delta:+d})",
+            details={"shot_id": shot_id, "decision": action, "entry_source": "MANUAL"},
+        )
+        if self.firestore is not None and self.firestore.is_connected:
+            ok, fb_msg = self.firestore.upload_game(self.game, sync_top_level=True)
+            base_entry["firebase_sync_status"] = "synced" if ok else f"failed: {fb_msg}"
+        save_game(self.game, self.games_dir)
+        return True, reason_msg
 
     def _relative(self, path: Path) -> str:
         """Evidence path relative to the games folder (only this reference goes to Firestore)."""

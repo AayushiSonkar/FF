@@ -71,6 +71,25 @@ from src.game_manager import (  # noqa: E402
 )
 from src.objects.detection_common import Detection, sample_color_reference  # noqa: E402
 from src.pipeline import FairStrikePipeline  # noqa: E402
+from src.workflow_state import (  # noqa: E402
+    PAGE_GROUPS,
+    SessionStage,
+    calibration_ready,
+    camera_ready,
+    check_page_access,
+    compute_stage,
+    detection_ready,
+    next_step_info,
+    transition_apply_calibration,
+    transition_camera_changed,
+    transition_create_match,
+    transition_end_match,
+    transition_new_board_frame,
+    transition_select_players,
+    transition_start_live,
+    transition_stop_camera,
+    workflow_steps_status,
+)
 from src.player_manager import (  # noqa: E402
     AuthError,
     PlayerRecord,
@@ -145,6 +164,7 @@ def init_state() -> None:
         "calibration": None,
         "pipeline": None,
         "last_result": None,
+        "last_shot_result": None,
         "firestore": FirestoreManager(),
         "scan_results": None,
         "camera_status": "Not tested",
@@ -194,19 +214,13 @@ def need_game() -> bool:
 
 def need_pipeline() -> bool:
     if not need_game():
+        st.button("🎮 Start a New Game ➔", on_click=set_page, args=("Start Game",), key="btn_calib_goto_start", type="primary")
         return False
+    if detection_ready(st.session_state):
+        return True
     if st.session_state.pipeline is None:
-        from src.board.click_calibration import find_saved_calibrations
-        calib = st.session_state.get("calibration")
-        if calib is None:
-            saved = find_saved_calibrations()
-            if saved:
-                try:
-                    calib = compute_calibration(saved[0].corners, BOARD_VIEW_SIZE)
-                    st.session_state.calibration = calib
-                except ValueError:
-                    calib = None
-        if calib is not None and st.session_state.get("game") is not None:
+        if camera_ready(st.session_state) and calibration_ready(st.session_state):
+            calib = st.session_state.get("calibration")
             game = st.session_state.game
             tm = TurnManager.from_game(
                 game,
@@ -224,13 +238,17 @@ def need_pipeline() -> bool:
                 turn_manager=tm,
             )
             return True
-        st.warning("Please calibrate the board first (Calibration page).")
+        if not camera_ready(st.session_state):
+            st.warning("Camera/board frame is not captured yet. Capture or upload a frame on Camera/Board, then calibrate.")
+        else:
+            st.warning("Please calibrate the board first (Calibration page).")
         return False
-    return True
+    return detection_ready(st.session_state)
 
 
 def stop_camera_activity() -> None:
-    """Clear the preview/live flags. The camera itself is released by the loops' finally blocks."""
+    """Clear the preview/live flags without resetting active match progress."""
+    transition_stop_camera(st.session_state)
     st.session_state.preview_active = False
     st.session_state.live_active = False
     st.session_state.camera_status = "Stopped"
@@ -290,22 +308,69 @@ def render_sidebar() -> str:
     st.sidebar.title("🎯 FairStrike")
     st.sidebar.caption("AI Carrom Umpiring System")
 
-    # ----- Quick Navigation (6 main shortcuts) -----
-    st.sidebar.subheader("Navigation")
-    quick_nav = {
-        "🏠 Dashboard":       "Home",
-        "👤 Players":         "Login / Register",
-        "🎮 Start Match":     "Start Game",
-        "📹 Live Umpiring":   "Live Detection",
-        "🏆 Match Results":   "Match Results",
-        "📋 Match History":   "Game History",
-    }
-    for label, target in quick_nav.items():
-        if st.sidebar.button(label, use_container_width=True, key=f"nav_{target}"):
-            st.session_state["page"] = target
-            st.rerun()
+    # ----- Workflow Step Progress & Recommended Next Step -----
+    stage = compute_stage(st.session_state)
+    nxt = next_step_info(st.session_state)
+    st.sidebar.caption(f"Workflow Stage: **{stage.value.replace('_', ' ').title()}**")
+    if st.sidebar.button(
+        f"Next: {nxt['label']}",
+        use_container_width=True,
+        type="primary",
+        key="nav_next_step",
+        help=nxt["reason"],
+    ):
+        st.session_state["page"] = nxt["target_page"]
+        st.rerun()
 
-    # ----- All pages in expander -----
+    with st.sidebar.expander("Match Flow Checklist", expanded=False):
+        for step in workflow_steps_status(st.session_state):
+            mark = "✅" if step["done"] else "⏳"
+            st.caption(f"{mark} {step['label']}")
+
+    # ----- Grouped Navigation across all 17 pages -----
+    group_icons = {
+        "Dashboard": "🏠 Dashboard",
+        "Setup": "🧭 Setup",
+        "Match": "🎯 Live Match",
+        "Review": "📊 Review & History",
+        "System": "⚙️ System",
+    }
+    short_labels = {
+        "Home": "Dashboard",
+        "Login / Register": "Login / Register",
+        "Player Profile": "Player Profile",
+        "Player Management": "Player Roster",
+        "Start Game": "Start Match",
+        "Camera/Board": "Camera / Board",
+        "Calibration": "Calibration",
+        "Live Detection": "Live Umpiring",
+        "Scoreboard & Turn": "Scoreboard & Turn",
+        "Shot Result": "Shot Result",
+        "Foul Result": "Foul Result",
+        "Match Results": "Match Results",
+        "Evidence": "Evidence",
+        "Game History": "Match History",
+        "Player Statistics": "Player Statistics",
+        "Firebase Status": "Firebase Status",
+        "Settings/About": "Settings / About",
+    }
+    current_page = st.session_state.get("page", "Home")
+    for grp_name, page_list in PAGE_GROUPS.items():
+        st.sidebar.subheader(group_icons.get(grp_name, grp_name))
+        for target in page_list:
+            allowed, _, _, _ = check_page_access(target, st.session_state)
+            prefix = "• " if current_page == target else ("" if allowed else "🔒 ")
+            label = f"{prefix}{short_labels.get(target, target)}"
+            if st.sidebar.button(
+                label,
+                use_container_width=True,
+                key=f"nav_{target}",
+                type="primary" if current_page == target else "secondary",
+            ):
+                st.session_state["page"] = target
+                st.rerun()
+
+    # ----- All pages flat selector preserved for direct jump & test compatibility -----
     with st.sidebar.expander("⚙️ All Pages"):
         page = st.radio("Select Page", PAGES, key="page")
 
@@ -387,8 +452,7 @@ def page_home() -> None:
             st.warning(f"Are you sure you want to end match `{game.game_id}`? Final scores ({game.score_player1} - {game.score_player2}) will be sealed.")
             cy, cn = st.columns(2)
             if cy.button("✅ Yes, Finalize Match", type="primary", key="btn_home_confirm_end"):
-                ok, msg = finalize_and_close_match(game, config.GAMES_DIR, st.session_state.firestore)
-                st.session_state.game = None
+                ok, msg = transition_end_match(st.session_state, config.GAMES_DIR, st.session_state.firestore)
                 st.session_state.confirm_home_end = False
                 st.success(msg)
                 st.rerun()
@@ -604,7 +668,7 @@ def page_start_game() -> None:
             p1_id = p1_record.player_id if p1_record else "p1_guest"
             p2_id = p2_record.player_id if p2_record else "p2_guest"
 
-            st.session_state.game = create_game(
+            created_game = create_game(
                 player1_id=p1_id,
                 player1_name=p1_name.strip() or "Player 1",
                 player2_id=p2_id,
@@ -613,49 +677,12 @@ def page_start_game() -> None:
                 player2_color=p2_color_choice.lower(),
                 starting_player=starting_player_key,
             )
-            st.session_state.turn_manager = TurnManager(
-                player1_id=p1_id,
-                player1_name=p1_name.strip() or "Player 1",
-                player2_id=p2_id,
-                player2_name=p2_name.strip() or "Player 2",
-                starting_player=starting_player_key,
-                player1_color=p1_color_choice.lower(),
-                player2_color=p2_color_choice.lower(),
-                require_queen_cover=True,
-            )
-            st.session_state.last_result = None
+            transition_create_match(st.session_state, created_game)
 
-            # Automate calibration reuse for unchanged setup (Task 2 & Task 5)
-            from src.board.click_calibration import find_saved_calibrations
-            calib = st.session_state.get("calibration")
-            if calib is None:
-                saved = find_saved_calibrations()
-                if saved:
-                    try:
-                        calib = compute_calibration(saved[0].corners, BOARD_VIEW_SIZE)
-                        st.session_state.calibration = calib
-                    except ValueError:
-                        calib = None
-
-            if calib is not None:
-                save_corners(st.session_state.game.game_id, calib.corners)
-                if st.session_state.get("frame") is not None:
-                    save_board_frame(st.session_state.frame, st.session_state.game.game_id)
-                    save_image(calib.warp(st.session_state.frame), board_calibrated_path(st.session_state.game.game_id))
-                st.session_state.pipeline = FairStrikePipeline(
-                    calib,
-                    st.session_state.game,
-                    firestore=st.session_state.firestore,
-                    queen_color_reference=st.session_state.queen_color_reference,
-                    striker_color_reference=st.session_state.striker_color_reference,
-                    black_color_reference=st.session_state.black_color_reference,
-                    white_color_reference=st.session_state.white_color_reference,
-                    turn_manager=st.session_state.turn_manager,
-                )
-                calib_msg = "✅ Verified board calibration automatically loaded and ready!"
+            if st.session_state.get("pipeline") is not None:
+                calib_msg = "✅ Verified board calibration on current frame reused and ready!"
             else:
-                st.session_state.pipeline = None
-                calib_msg = "Please verify board calibration on the Calibration page."
+                calib_msg = "Next step: capture a board frame on Camera/Board and calibrate the 4 corners."
 
             st.success(f"New match initialized: `{st.session_state.game.game_id}` ({p1_name} vs {p2_name}). {calib_msg}")
 
@@ -687,37 +714,12 @@ def page_start_game() -> None:
                 save_game(game)
                 st.rerun()
             if t_col4.button("🏁 End Match & Finalize", use_container_width=True):
-                if len(game.shots) == 0:
-                    game.status = "incomplete"
-                    game.winner_id = ""
-                    game.winner_name = "Incomplete / Unplayed"
-                    game.finished_at = utc_now_iso()
-                    save_game(game)
-                    st.warning("Match ended with 0 recorded shots. Marked as Incomplete. Player statistics were not modified.")
-                    st.rerun()
-
-                if game.score_player1 > game.score_player2:
-                    winner_id, winner_name = game.player1_id, game.player1_name
-                    p1_won, p2_won = True, False
-                elif game.score_player2 > game.score_player1:
-                    winner_id, winner_name = game.player2_id, game.player2_name
-                    p1_won, p2_won = False, True
+                ok, msg = transition_end_match(st.session_state, config.GAMES_DIR, st.session_state.firestore)
+                if game.status == "incomplete":
+                    st.warning(msg)
                 else:
-                    winner_id, winner_name = "tie", "Draw / Tie"
-                    p1_won, p2_won = False, False
-
-                game.finish_with_winner(winner_id, winner_name)
-                # Count shots/fouls per player - match against "player1"/"player2" turn keys
-                p1_shots = sum(1 for s in game.shots if s.get("player") in ("player1", game.player1_name))
-                p2_shots = sum(1 for s in game.shots if s.get("player") in ("player2", game.player2_name))
-                p1_fouls = sum(1 for f in game.fouls if f.get("player") in ("player1", game.player1_name))
-                p2_fouls = sum(1 for f in game.fouls if f.get("player") in ("player2", game.player2_name))
-
-                record_match_result(game.player1_id, game.game_id, won=p1_won, shots=p1_shots, fouls=p1_fouls, points=game.score_player1)
-                record_match_result(game.player2_id, game.game_id, won=p2_won, shots=p2_shots, fouls=p2_fouls, points=game.score_player2)
-                save_game(game)
-                st.success(f"Match concluded! Winner: {winner_name} (Final Score: {game.score_player1} - {game.score_player2})")
-                st.balloons()
+                    st.success(msg)
+                    st.balloons()
                 st.rerun()
 
             st.write(f"**Storage Directory:** `{config.get_game_dir(game.game_id)}`")
@@ -808,6 +810,10 @@ def _camera_selection_panel() -> None:
 
     source = selected_source()
     if source is not None:
+        if st.session_state.get("workflow_camera_source") is None:
+            st.session_state["workflow_camera_source"] = str(source)
+        elif st.session_state["workflow_camera_source"] != str(source):
+            transition_camera_changed(st.session_state, source)
         names = [AUTO_BACKEND] + [b.name for b in candidate_backends(source)]
         st.selectbox("OpenCV Capture Backend", names, key="camera_backend_choice")
         st.write(
@@ -857,11 +863,15 @@ def _handle_capture_request() -> None:
         st.session_state.camera_status = "No frame received"
         st.error(manager.last_error)
         return
-    st.session_state.frame = frame
-    st.session_state.frame_source = f"camera {manager.source} ({manager.backend_name})"
+    st.session_state["workflow_camera_source"] = str(manager.source)
+    transition_new_board_frame(
+        st.session_state,
+        frame,
+        f"camera {manager.source} ({manager.backend_name})",
+    )
+    st.session_state.calib_points = []
+    st.session_state.calib_last_click = None
     st.session_state.camera_status = f"Connected ({manager.backend_name})"
-    st.session_state.calibration = None
-    st.session_state.pipeline = None
     st.success("Board frame captured successfully.")
 
 
@@ -907,10 +917,9 @@ def _upload_controls() -> None:
         if image is None:
             st.error("Failed to decode uploaded image file.")
         else:
-            st.session_state.frame = image
-            st.session_state.frame_source = f"uploaded file ({uploaded.name})"
-            st.session_state.calibration = None
-            st.session_state.pipeline = None
+            transition_new_board_frame(st.session_state, image, f"uploaded file ({uploaded.name})")
+            st.session_state.calib_points = []
+            st.session_state.calib_last_click = None
             st.success("Board image successfully loaded.")
 
 
@@ -953,15 +962,12 @@ def page_camera_board() -> None:
 
 # ------------------------------------------------------------------ PAGE 4: CALIBRATION
 def _apply_calibration(frame: np.ndarray, corners: list) -> None:
-    game = st.session_state.game
-    try:
-        ordered = validate_corners(corners, frame.shape)
-        calibration = compute_calibration(ordered, BOARD_VIEW_SIZE)
-    except ValueError as error:
-        st.error(f"Calibration computation failed: {error}")
+    ok, msg = transition_apply_calibration(st.session_state, frame, corners)
+    if not ok:
+        st.error(msg)
         return
 
-    # Check board view suitability
+    calibration = st.session_state.calibration
     from src.board.board_validator import validate_board_view
     board_view = calibration.warp(frame)
     val = validate_board_view(board_view)
@@ -970,28 +976,6 @@ def _apply_calibration(frame: np.ndarray, corners: list) -> None:
             f"⚠️ **Carrom board not detected.** {val.message}\n\n"
             "Please adjust the camera or upload a valid board image."
         )
-
-    save_board_frame(frame, game.game_id)
-    save_corners(game.game_id, ordered)
-    save_image(board_view, board_calibrated_path(game.game_id))
-    st.session_state.calibration = calibration
-
-    tm = TurnManager.from_game(
-        game,
-        require_queen_cover=getattr(game, "require_queen_cover", True),
-    )
-    st.session_state.turn_manager = tm
-
-    st.session_state.pipeline = FairStrikePipeline(
-        calibration,
-        game,
-        firestore=st.session_state.firestore,
-        queen_color_reference=st.session_state.queen_color_reference,
-        striker_color_reference=st.session_state.striker_color_reference,
-        black_color_reference=st.session_state.black_color_reference,
-        white_color_reference=st.session_state.white_color_reference,
-        turn_manager=tm,
-    )
     st.success("Calibration saved! The board view is ready for object detection.")
 
 
@@ -1152,6 +1136,7 @@ def page_calibration() -> None:
     st.caption("Automatic board detection with manual corner fallback for perspective transform.")
 
     if not need_game():
+        st.button("🎮 Start a New Game ➔", on_click=set_page, args=("Start Game",), key="btn_calib_goto_start", type="primary")
         return
     frame = st.session_state.frame
     if frame is None:
@@ -1182,17 +1167,12 @@ def page_calibration() -> None:
                 )
                 st.session_state.calib_message = result.message
 
-        if st.session_state.get("board_detect_debug") is not None:
-            with st.expander("🔬 Board Detection Debug Visualization (Candidates, Corners & Bounding Box)", expanded=True):
-                st.image(st.session_state.board_detect_debug, channels="BGR", use_container_width=True,
-                         caption="OpenCV Board Detection Debug View: Cyan=Candidate Quads, Green=Selected Board Quad, Circles=Corners, Grey=Bounding Box")
-
         # Readiness checklist
         st.subheader("Setup Readiness")
         rdy1, rdy2, rdy3, rdy4, rdy5 = st.columns(5)
-        cam_ok  = st.session_state.camera_status in ("Streaming", "Captured", "Ready", "Paused (idle)")
+        cam_ok   = camera_ready(st.session_state)
         frame_ok = frame is not None
-        cal_ok  = st.session_state.calibration is not None
+        cal_ok   = calibration_ready(st.session_state)
 
         rdy1.metric("Camera",      "✅ Ready"    if cam_ok   else "⚠️ Check")
         rdy2.metric("Frame",       "✅ Loaded"   if frame_ok else "⚠️ Missing")
@@ -1223,6 +1203,15 @@ def page_calibration() -> None:
         else:
             rdy4.metric("Coins",   "⚠️ Pending")
             rdy5.metric("Striker", "⚠️ Pending")
+
+    if st.session_state.get("board_detect_debug") is not None:
+        with st.expander("🔬 Board Detection Debug Visualization (Candidates, Corners & Bounding Box)", expanded=True):
+            st.image(
+                st.session_state.board_detect_debug,
+                channels="BGR",
+                use_column_width=True,
+                caption="OpenCV Board Detection Debug View: Cyan=Candidate Quads, Green=Selected Board Quad, Circles=Corners, Grey=Bounding Box",
+            )
 
     st.divider()
     st.subheader("Manual Four-Corner Selection (Fallback)")
@@ -1458,26 +1447,82 @@ def _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder,
 
     with ledger_holder.container():
         st.subheader("Latest Shot & Foul Analysis")
-        if last_res and last_res.verdict:
-            v = last_res.verdict
-            if last_res.shot:
-                bs = last_res.shot.baseline_side
+        board_ok = getattr(last_res, "board_valid", True) if last_res else True
+        fsm_now = getattr(last_res, "state", "READY") if last_res else "READY"
+        live_shot_res = last_res if (last_res and (last_res.verdict is not None or last_res.shot is not None)) else (
+            getattr(pipeline, "last_completed_shot_result", None) or st.session_state.get("last_shot_result")
+        )
+        latest_saved_shot = game.shots[-1] if game.shots else None
+
+        def _render_saved_shot_entry(s_rec: dict) -> None:
+            raw_v = str(s_rec.get("verdict") or s_rec.get("result") or "UNKNOWN")
+            is_man = bool(s_rec.get("manual_override")) or s_rec.get("entry_source") == "MANUAL"
+            man_tag = " **[MANUAL]**" if is_man else ""
+            bs = s_rec.get("shot_owner") or s_rec.get("baseline_side") or "unknown"
+            bs_label = {
+                "player1": f"🔴 {game.player1_name} (Bottom Baseline)",
+                "player2": f"⚪ {game.player2_name} (Top Baseline)",
+                "unknown": "❓ Unknown baseline",
+            }.get(bs, "❓ Unknown")
+            st.caption(f"State: `{raw_v if raw_v != 'NEEDS_REVIEW' else 'UNKNOWN'}`{man_tag} · Shooter: {bs_label}")
+            if raw_v in ("UNKNOWN", "NEEDS_REVIEW"):
+                reason = s_rec.get("verdict_reason") or s_rec.get("foul_reason") or "Not enough evidence"
+                st.warning(f"⚠️ **UNKNOWN{man_tag}:** {reason}. Needs referee confirmation; score & turn unchanged.")
+            elif raw_v == "FOUL":
+                reason = s_rec.get("foul_reason") or s_rec.get("verdict_reason") or "Rule violated"
+                st.error(f"🚨 **FOUL CONFIRMED{man_tag}:** {s_rec.get('rule_id', '')} — {reason}")
+            elif raw_v == "VALID":
+                pockets = s_rec.get("pocketed_coins", []) or []
+                delta = s_rec.get("score_delta", 0)
+                retained = s_rec.get("retained_turn", False)
+                if pockets:
+                    if retained:
+                        st.success(f"✅ **VALID SHOT — COIN POCKETED{man_tag}:** {', '.join(pockets).title()} | Delta: {delta:+d} | Turn retained.")
+                    else:
+                        st.info(f"✅ **VALID SHOT — OPPONENT COIN / UNCOVERED{man_tag}:** {', '.join(pockets).title()} | Delta: {delta:+d} (no transfer) | Turn passed.")
+                else:
+                    st.info(f"✅ **VALID SHOT (No Coin Pocketed){man_tag}:** Turn handed over according to Custom Prototype Scoring.")
+            ev = s_rec.get("evidence_path")
+            if ev:
+                from src import config as _cfg
+                ev_p = Path(_cfg.GAMES_DIR) / ev if not Path(ev).is_absolute() else Path(ev)
+                if ev_p.exists():
+                    st.image(str(ev_p), caption="Saved Evidence Image", width=450)
+
+        if not board_ok:
+            st.caption("State: `UNKNOWN` (Board view not verified)")
+            st.warning("⚠️ **UNKNOWN — Board not visible or camera shifted.** No shot, score, or foul recorded.")
+        elif live_shot_res and live_shot_res.verdict:
+            v = live_shot_res.verdict
+            shot_obj = live_shot_res.shot
+            shot_base = shot_obj.baseline_side if shot_obj else live_side
+            # Strict NO VERDICT WITHOUT EVIDENCE guard:
+            # Never render VALID SHOT if classification is UNKNOWN or no shot object was completed.
+            is_unverified_valid = (
+                v.result == "VALID"
+                and (shot_obj is None or (live_side == "unknown" and shot_base == "unknown"))
+            )
+            if v.result in ("UNKNOWN", "NEEDS_REVIEW") or is_unverified_valid:
+                reason = getattr(v, "reason", "") or (
+                    v.needs_review_items[0].message if v.needs_review_items else "Not enough evidence (classification UNKNOWN)"
+                )
+                st.caption("State: `UNKNOWN`")
+                st.warning(f"⚠️ **UNKNOWN — Not enough evidence (needs confirmation):** {reason}. Score unchanged, turn kept.")
+            elif v.is_foul:
+                st.caption("State: `FOUL`")
+                st.error(f"🚨 **FOUL CONFIRMED:** {v.result} — {v.violations[0].name if v.violations else 'Penalty Applied'}")
+                st.write(f"**Reason:** {v.violations[0].message if v.violations else 'Rule violated'}")
+                st.caption("Foul consequence: -1 Point penalty applied to responsible player, turn passes to opponent.")
+            else:
+                st.caption("State: `VALID`")
                 bs_label = {
                     "player1": f"🔴 {game.player1_name} (Bottom Baseline)",
                     "player2": f"⚪ {game.player2_name} (Top Baseline)",
                     "unknown": "❓ Baseline not detected",
-                }.get(bs, "❓ Unknown")
-                st.info(f"**Shot Owner (from striker baseline):** {bs_label}")
-            if v.is_foul:
-                st.error(f"🚨 **FOUL CONFIRMED:** {v.result} — {v.violations[0].name if v.violations else 'Penalty Applied'}")
-                st.write(f"**Reason:** {v.violations[0].message if v.violations else 'Rule violated'}")
-                st.caption("Foul consequence: -1 Point penalty applied to responsible player, turn passes to opponent.")
-            elif v.is_needs_review:
-                review_m = v.needs_review_items[0].message if v.needs_review_items else "Needs review"
-                st.warning(f"⚠️ **NEEDS UMPIRE REVIEW:** {review_m}. No points deducted, foul count unchanged.")
-            else:
-                pockets = last_res.shot.pocketed_coins if last_res.shot else []
-                last_shot_rec = game.shots[-1] if game.shots else {}
+                }.get(shot_base, "❓ Unknown")
+                st.info(f"**Shot Owner (locked at start):** {bs_label}")
+                pockets = shot_obj.pocketed_coins if shot_obj else []
+                last_shot_rec = latest_saved_shot or {}
                 last_delta = last_shot_rec.get("score_delta", 0)
                 last_retained = last_shot_rec.get("retained_turn", False)
                 if pockets:
@@ -1488,9 +1533,15 @@ def _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder,
                 else:
                     st.info("✅ **VALID SHOT (No Coin Pocketed):** Turn handed over to opponent according to Custom Prototype Scoring.")
 
-            if last_res.evidence_path and Path(last_res.evidence_path).exists():
-                st.image(str(last_res.evidence_path), caption="Saved Foul Evidence Image", width=450)
+            if live_shot_res.evidence_path and Path(live_shot_res.evidence_path).exists():
+                st.image(str(live_shot_res.evidence_path), caption="Saved Evidence Image", width=450)
+        elif fsm_now in ("STRIKER_MOVING", "OBJECTS_MOVING"):
+            st.caption("State: `IN_PROGRESS`")
+            st.info("🔄 **Shot in progress** — tracking striker and coins until stationary.")
+        elif latest_saved_shot is not None:
+            _render_saved_shot_entry(latest_saved_shot)
         else:
+            st.caption("State: `NO_SHOT`")
             st.caption("No shot has been analyzed in this session yet. Take a shot on the board or press 'Analyze Current Frame'.")
 
 
@@ -1856,6 +1907,7 @@ def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_
                 st.session_state.last_result = result
 
                 if result.shot is not None:
+                    st.session_state.last_shot_result = result
                     shot_completed_in_batch = True
                     shot_owner = getattr(result.shot, "baseline_side", "unknown")
                     owner_name = (
@@ -1909,17 +1961,23 @@ def page_live_detection() -> None:
     st.header("📹 Live Umpiring & Automated Foul Detection")
 
     if not need_pipeline():
+        _, reason, redir_page, redir_label = check_page_access("Live Detection", st.session_state)
+        if reason:
+            st.warning(reason)
         st.info(
             "**Setup required before umpiring:**\n"
             "1. Start a match on the **Start Game** page.\n"
-            "2. Calibrate the board on the **Calibration** page.\n"
-            "3. Return here and press ▶ Start Live."
+            "2. Capture or upload a board image on the **Camera/Board** page.\n"
+            "3. Calibrate the 4 corners on the **Calibration** page.\n"
+            "4. Return here and press ▶ Start Live."
         )
-        col_a, col_b = st.columns(2)
+        col_a, col_b, col_c = st.columns(3)
         col_a.button("🎮 Start Match", on_click=set_page, args=("Start Game",),
-                     key="btn_live_start_match", type="primary", use_container_width=True)
-        col_b.button("🔧 Calibrate Board", on_click=set_page, args=("Calibration",),
-                     key="btn_live_calibrate_board", use_container_width=True)
+                     key="btn_live_start_match", type="primary" if redir_page == "Start Game" else "secondary", use_container_width=True)
+        col_b.button("📷 Camera / Board", on_click=set_page, args=("Camera/Board",),
+                     key="btn_live_camera_board", type="primary" if redir_page == "Camera/Board" else "secondary", use_container_width=True)
+        col_c.button("🔧 Calibrate Board", on_click=set_page, args=("Calibration",),
+                     key="btn_live_calibrate_board", type="primary" if redir_page == "Calibration" else "secondary", use_container_width=True)
         return
 
     game = st.session_state.game
@@ -2043,7 +2101,7 @@ def page_live_detection() -> None:
     c_b1, c_b2, c_b3, c_b4, c_b5 = st.columns(5)
     c_b1.button(
         "▶ Start Live",
-        on_click=lambda: st.session_state.update(live_active=True, preview_active=False),
+        on_click=lambda: transition_start_live(st.session_state),
         type="primary",
         use_container_width=True,
         key="btn_live_start_stream",
@@ -2061,9 +2119,7 @@ def page_live_detection() -> None:
         st.warning(f"⚠️ Are you sure you want to conclude Match `{game.game_id}`? Final scores ({game.score_player1} - {game.score_player2}) will be sealed.")
         cy, cn = st.columns(2)
         if cy.button("✅ Yes, Finalize Match", type="primary", key="btn_live_confirm_end"):
-            ok, msg = finalize_and_close_match(game, config.GAMES_DIR, st.session_state.firestore)
-            st.session_state.confirm_live_end = False
-            st.session_state.live_active = False
+            ok, msg = transition_end_match(st.session_state, config.GAMES_DIR, st.session_state.firestore)
             st.success(msg)
             st.balloons()
             st.rerun()
@@ -2119,6 +2175,8 @@ def page_live_detection() -> None:
         if target_frame is not None:
             result = pipeline.process_frame(target_frame)
             st.session_state.last_result = result
+            if result.shot is not None:
+                st.session_state.last_shot_result = result
             image_holder.image(
                 result.annotated,
                 channels="BGR",
@@ -2141,9 +2199,36 @@ def page_live_detection() -> None:
         _render_diagnostics_panel(st.session_state.get("last_result"), game, pipeline, diag_holder)
 
     # =========================================================================
-    # 3. MANUAL UMPIRE CONTROLS
+    # 3. REFEREE CONFIRMATION (MANUAL FALLBACK) & UMPIRE CONTROLS
     # =========================================================================
     st.divider()
+    st.subheader("Referee Confirmation (Manual Fallback)")
+    st.caption(
+        "Use when visual evidence is UNKNOWN / inconclusive. Every action here is recorded explicitly as MANUAL."
+    )
+    ref_c1, ref_c2, ref_c3 = st.columns(3)
+    if ref_c1.button("✅ Legal Miss (No Pocket) [MANUAL]", key="btn_ref_valid", use_container_width=True):
+        ok, ref_msg = pipeline.apply_manual_referee_confirmation("VALID")
+        if ok:
+            st.session_state.last_shot_result = None
+            st.session_state.last_result = None
+            st.toast(ref_msg)
+            st.rerun()
+    if ref_c2.button("🚨 Confirm Foul (-1 Pt) [MANUAL]", key="btn_ref_foul", use_container_width=True):
+        ok, ref_msg = pipeline.apply_manual_referee_confirmation("FOUL")
+        if ok:
+            st.session_state.last_shot_result = None
+            st.session_state.last_result = None
+            st.toast(ref_msg)
+            st.rerun()
+    if ref_c3.button("🎯 Own Coin Pocketed (+1) [MANUAL]", key="btn_ref_pocket", use_container_width=True):
+        ok, ref_msg = pipeline.apply_manual_referee_confirmation("POCKET")
+        if ok:
+            st.session_state.last_shot_result = None
+            st.session_state.last_result = None
+            st.toast(ref_msg)
+            st.rerun()
+
     st.subheader("Manual Umpire Adjustments")
     m_adj1, m_adj2, m_adj3, m_adj4 = st.columns(4)
     if m_adj1.button(f"+1 Pt ({game.player1_name[:10]})", key="btn_adj_p1_plus", use_container_width=True):
@@ -2191,6 +2276,11 @@ def page_live_detection() -> None:
 # ------------------------------------------------------------------ PAGE 6: SHOT RESULT
 def page_shot_result() -> None:
     st.header("Shot Result")
+    allowed, reason, redir_page, redir_label = check_page_access("Shot Result", st.session_state)
+    if not allowed:
+        st.warning(reason)
+        st.button(redir_label, on_click=set_page, args=(redir_page,), key="btn_shot_res_redirect", type="primary")
+        return
     result = st.session_state.last_result
     if result is None or result.shot is None:
         st.info("No shot has been completed yet.")
@@ -2206,6 +2296,11 @@ def page_shot_result() -> None:
 # ------------------------------------------------------------------ PAGE 7: FOUL RESULT
 def page_foul_result() -> None:
     st.header("Foul Result")
+    allowed, reason, redir_page, redir_label = check_page_access("Foul Result", st.session_state)
+    if not allowed:
+        st.warning(reason)
+        st.button(redir_label, on_click=set_page, args=(redir_page,), key="btn_foul_res_redirect", type="primary")
+        return
     result = st.session_state.last_result
     if result is None or result.verdict is None:
         st.info("No result yet.")
@@ -2695,11 +2790,15 @@ def page_player_profile() -> None:
         return
 
     logged = st.session_state.get("logged_in_player")
+    if logged is None:
+        st.info("🔒 Not logged in. Sign in on **Login / Register** to view your own profile automatically, or browse any player below.")
+        st.button("Go to Login / Register ➔", on_click=set_page, args=("Login / Register",), key="btn_prof_goto_login")
+
     default_name = logged.name if logged else all_players[0].name
     names = [p.name for p in all_players]
 
     chosen_name = st.selectbox(
-        "Select Player Profile",
+        "Select Player Profile" if logged else "Browse Registered Player Profile (Read-Only)",
         names,
         index=names.index(default_name) if default_name in names else 0,
     )
@@ -2765,16 +2864,16 @@ def page_scoreboard_turn() -> None:
     st.header("Scoreboard & Turn Management")
     st.caption("Active player rotation, live points tally, and referee umpiring controls.")
 
+    allowed, reason, redir_page, redir_label = check_page_access("Scoreboard & Turn", st.session_state)
+    if not allowed:
+        st.warning(reason)
+        st.button("Go to Start Game ➔", on_click=set_page, args=(redir_page,), key="btn_sb_goto_start", type="primary")
+        return
+
     game = st.session_state.game
     if game is None:
-        recent_ids = list_game_ids()
-        if recent_ids:
-            game = load_game(recent_ids[-1])
-            st.session_state.game = game
-
-    if game is None:
         st.info("No active match session. Please start a match on the 'Start Game' page first.")
-        st.button("Go to Start Game ➔", on_click=set_page, args=("Start Game",), type="primary")
+        st.button("Go to Start Game ➔", on_click=set_page, args=("Start Game",), key="btn_sb_goto_start_empty", type="primary")
         return
 
     # Always synchronize with the saved game file
@@ -2933,24 +3032,31 @@ def page_match_results() -> None:
     st.header("🏆 Match Results & Conclusion")
     st.caption("Final score summary, player attribution, and official match result.")
 
-    game = st.session_state.game
+    session_game = st.session_state.get("game")
+    game = session_game
+    read_only_saved = False
     if game is None:
         recent_ids = list_game_ids()
-        if recent_ids:
-            game = load_game(recent_ids[-1])
-            st.session_state.game = game
+        if not recent_ids:
+            st.info("No match records found yet. Start a match session on the **Start Game** page.")
+            st.button("🎮 Start Match", on_click=set_page, args=("Start Game",), key="btn_results_goto_start", type="primary")
+            return
+        options = list(reversed(recent_ids))
+        chosen_gid = st.selectbox("Select Saved Match Record (Read-Only Review)", options, key="results_saved_match_select")
+        game = load_game(chosen_gid)
+        read_only_saved = True
 
     if game is None:
-        st.error("❌ Synchronization Error: No match record could be retrieved from local storage.")
-        st.info("Start a new match session on the **Start Game** page.")
+        st.info("Selected match record is unavailable. Start a new match session on the **Start Game** page.")
         st.button("🎮 Start Match", on_click=set_page, args=("Start Game",), key="btn_results_goto_start", type="primary")
         return
 
-    # Always synchronize with the authoritative persisted file on disk
+    # Synchronize with persisted disk record without mutating session_game when browsing read-only
     fresh = load_game(game.game_id)
     if fresh is not None:
         game = fresh
-        st.session_state.game = fresh
+        if not read_only_saved:
+            st.session_state.game = fresh
 
     st.subheader(f"Match Session: `{game.game_id}` — {game.player1_name} vs {game.player2_name}")
     p1_s, p2_s = game.score_player1, game.score_player2
@@ -3053,7 +3159,7 @@ def page_match_results() -> None:
 
     st.divider()
 
-    if not is_finished:
+    if not is_finished and not read_only_saved:
         f_col1, f_col2 = st.columns(2)
         if f_col1.button("🏆 End Match & Finalize Result", type="primary", use_container_width=True):
             stop_camera_activity()
