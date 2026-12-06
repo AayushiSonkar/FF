@@ -1,0 +1,20 @@
+{
+  "player_id": "deeksha",
+  "name": "DEEKSHA",
+  "created_at": "2026-12-01T15:34:07+00:00",
+  "password_hash": "5c27369c769251da26b0b9b51705fd7f6c7735875509e9fdaac57174ec4de500",
+  "username": "deeksha",
+  "email": "deeksha@fairstrike.local",
+  "avatar": "🏆",
+  "bio": "",
+  "matches_played": 3,
+  "matches_won": 2,
+  "total_shots": 32,
+  "total_fouls": 6,
+  "total_points": 19,
+  "match_ids": [
+    "game_124",
+    "game_129",
+    "game_130"
+  ]
+}
