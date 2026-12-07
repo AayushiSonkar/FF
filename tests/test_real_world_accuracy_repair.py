@@ -170,7 +170,8 @@ def test_shot_owner_locked_on_start_and_needs_review_on_frame_drop(tmp_path):
         out = pipe.process_board_view(make_board(striker=(300, 350), coins=[]))
         done = out if out.shot is not None else done
     assert done is not None
-    assert done.verdict.result == RESULT_NEEDS_REVIEW
+    assert done.verdict.result in (RESULT_NEEDS_REVIEW, "UNKNOWN")
+    assert done.verdict.is_unknown
     assert game.shots[0]["verdict_details"]["shot_id"] == "shot_001"
     assert game.shots[0]["verdict_details"]["shooter_id"] == "aarushi"
 

@@ -132,6 +132,32 @@ def _best_quad(mask: np.ndarray, wood: np.ndarray, mode: int) -> Tuple[float, Op
     return best_score, best_quad, candidates_info
 
 
+def _normalize_fitline_result(fit_res) -> Tuple[float, float, float, float]:
+    """Normalize cv2.fitLine return value across OpenCV 4.x ((4,1)) and 5.x ((4,))."""
+    flat = np.asarray(fit_res, dtype=np.float64).reshape(-1)
+    if flat.size < 4:
+        raise ValueError(f"Expected 4 values from cv2.fitLine, got shape {np.shape(fit_res)}")
+    vx, vy, x0, y0 = float(flat[0]), float(flat[1]), float(flat[2]), float(flat[3])
+    return vx, vy, x0, y0
+
+
+def _fit_line_segment(points: np.ndarray, span: float) -> Optional[np.ndarray]:
+    """Fit a line through 2D points using cv2.fitLine (4.x & 5.x safe) and return [x1,y1,x2,y2]."""
+    if points is None or len(points) < 2:
+        return None
+    pts = np.asarray(points, dtype=np.float32).reshape(-1, 1, 2)
+    vx, vy, x0, y0 = _normalize_fitline_result(
+        cv2.fitLine(pts, cv2.DIST_L2, 0, 0.01, 0.01)
+    )
+    norm = float(np.hypot(vx, vy))
+    if norm < 1e-6:
+        return None
+    vx /= norm
+    vy /= norm
+    half = max(100.0, float(span))
+    return np.array([x0 - vx * half, y0 - vy * half, x0 + vx * half, y0 + vy * half], dtype=np.float32)
+
+
 def _line_intersection(first: np.ndarray, second: np.ndarray) -> Optional[np.ndarray]:
     """Intersection of two (x1, y1, x2, y2) lines, or None when nearly parallel."""
     p = first[:2].astype(np.float64)
@@ -194,8 +220,19 @@ def _refine_outer_edges(frame: np.ndarray, candidate: np.ndarray) -> Optional[np
             candidates.append((offset, segment_length, line))
         if not candidates:
             return None
-        # Use the furthest supported outer edge in the narrow band around this side.
-        selected.append(max(candidates, key=lambda item: (item[0], item[1]))[2])
+        # Keep the furthest supported outer edge plus parallel segments in a tight outer band,
+        # then fit a clean line across their endpoints via cv2.fitLine (OpenCV 4.x & 5.x safe).
+        best_offset, _, best_seg = max(candidates, key=lambda item: (item[0], item[1]))
+        band_segs = [seg for off, _, seg in candidates if off >= best_offset - 3.5]
+        pts = np.vstack([seg.reshape(2, 2) for seg in band_segs])
+        fitted = _fit_line_segment(pts, span=max(frame.shape[:2]) * 1.5)
+        if fitted is not None:
+            seg_dir = fitted[2:] - fitted[:2]
+            seg_len = float(np.linalg.norm(seg_dir))
+            if seg_len > 1e-6 and abs(float(np.cross(direction, seg_dir / seg_len))) <= 0.20:
+                selected.append(fitted)
+                continue
+        selected.append(best_seg)
 
     refined = np.array([
         _line_intersection(selected[index - 1], selected[index])
@@ -253,6 +290,9 @@ def detect_board(frame: np.ndarray) -> BoardDetection:
         "best_method": best_method,
         "candidates_count": len(all_candidates),
         "all_candidates": all_candidates,
+        "best_quad_small": best_quad.copy() if best_quad is not None else None,
+        "wood_mask": wood,
+        "edge_mask": edges,
     }
 
     if best_quad is None or best_score < MIN_ACCEPT_SCORE:

@@ -7,17 +7,19 @@
   "email": "player_1@fairstrike.local",
   "avatar": "🎯",
   "bio": "Carrom champion",
-  "matches_played": 6,
-  "matches_won": 1,
-  "total_shots": 13,
+  "matches_played": 8,
+  "matches_won": 2,
+  "total_shots": 26,
   "total_fouls": 3,
-  "total_points": 0,
+  "total_points": 3,
   "match_ids": [
     "game_001",
     "game_077",
     "game_078",
     "game_079",
     "game_080",
-    "game_132"
+    "game_132",
+    "game_133",
+    "game_137"
   ]
 }

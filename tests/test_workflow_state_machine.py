@@ -25,8 +25,7 @@ APP_PATH = str(ROOT / "src" / "app" / "streamlit_app.py")
 
 ALL_PAGES = [
     "Home", "Login / Register", "Player Profile", "Player Management",
-    "Start Game", "Camera/Board", "Calibration",
-    "Live Detection", "Scoreboard & Turn", "Shot Result", "Foul Result",
+    "Start Game", "Live Detection", "Scoreboard & Turn", "Shot Result", "Foul Result",
     "Match Results", "Evidence", "Game History", "Player Statistics",
     "Firebase Status", "Settings/About",
 ]
@@ -181,7 +180,7 @@ def test_out_of_order_guards_block_unready_pages(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "GAMES_DIR", tmp_path)
 
     # Fresh empty session: match & protected pages must show guard and zero exceptions
-    for page in ("Calibration", "Live Detection", "Scoreboard & Turn", "Shot Result", "Foul Result"):
+    for page in ("Live Detection", "Scoreboard & Turn", "Shot Result", "Foul Result"):
         app = AppTest.from_file(APP_PATH, default_timeout=30)
         app.run()
         app.sidebar.radio[0].set_value(page).run()
@@ -191,19 +190,17 @@ def test_out_of_order_guards_block_unready_pages(tmp_path, monkeypatch):
         if page == "Scoreboard & Turn":
             assert app.session_state["game"] is None
 
-    # After Start Game ONLY (no Camera/Board, no Calibration) -> Live Detection must NOT auto-enable!
-    # Even if stale saved calibration exists on disk!
+    # After Start Game ONLY (no verified frame in memory) -> pipeline must NOT auto-enable from stale disk corners!
     app = AppTest.from_file(APP_PATH, default_timeout=30)
     app.run()
     g = create_game(tmp_path, player1_name="DEEKSHA", player2_name="Aayushi")
-    # Save stale corners in game folder without capturing frame
     from src.board.board_selection import save_corners
     save_corners(g.game_id, [[10, 10], [580, 10], [580, 580], [10, 580]])
     app.session_state["game"] = g
     app.sidebar.radio[0].set_value("Live Detection").run()
     assert not app.exception
-    assert app.session_state["pipeline"] is None, "Must NOT auto-enable Live Detection without verified board frame"
-    assert any("camera" in w.value.lower() or "calibrate" in w.value.lower() or "board frame" in w.value.lower() for w in app.warning)
+    assert app.session_state["pipeline"] is None, "Must NOT auto-enable Live Detection without verified board calibration"
+    assert app.session_state["calibration"] is None
 
 
 def test_review_pages_work_without_live_session(tmp_path, monkeypatch):
@@ -232,57 +229,64 @@ def test_grouped_navigation_sidebar_preserves_all_pages():
 # 3. Full End-to-End In-Order Flow with Fake Camera & Fake Clicks
 # ---------------------------------------------------------------------------
 
-def test_full_in_order_flow_players_match_camera_calib_live_result_history(tmp_path, monkeypatch):
+def test_full_in_order_flow_players_match_autocalib_live_result_history(tmp_path, monkeypatch):
+    import cv2
+    import src.app.streamlit_app as sa
     import src.camera.phone_camera as phone_camera
     import src.player_manager as pm
     monkeypatch.setattr(config, "GAMES_DIR", tmp_path)
     monkeypatch.setattr(pm, "PLAYERS_DIR", tmp_path / "players")
     (tmp_path / "players").mkdir(exist_ok=True)
+    monkeypatch.setattr(sa, "AUTO_CALIB_PREVIEW_PAUSE_SEC", 0.0)
+    monkeypatch.setattr(sa, "AUTO_CALIB_MAX_ATTEMPTS", 1)
+
+    real_frame = cv2.imread(str(ROOT / "tests" / "data" / "real_board_frame_game014.png"))
+    assert real_frame is not None
+
+    class _StreamCam:
+        def __init__(self):
+            self.n = 0
+            self.released = False
+
+        def isOpened(self):
+            return not self.released
+
+        def read(self):
+            self.n += 1
+            if self.n <= 26:
+                return True, real_frame.copy()
+            return False, None
+
+        def set(self, *args):
+            return True
+
+        def release(self):
+            self.released = True
+
     monkeypatch.setattr(
         phone_camera,
         "default_capture_factory",
-        _FakeDevices(working={1}, frame_factory=lambda: make_board(striker=(300, 520), coins=[("black", (160, 160)), ("white", (430, 430))])),
+        lambda src, api: _StreamCam(),
     )
-    fake_clicks = _make_fake_clicks([(0, 0), (599, 0), (599, 599), (0, 599)])
-    mod = types.ModuleType("streamlit_image_coordinates")
-    mod.streamlit_image_coordinates = fake_clicks
-    monkeypatch.setitem(sys.modules, "streamlit_image_coordinates", mod)
 
     app = AppTest.from_file(APP_PATH, default_timeout=30)
     app.run()
 
-    # Step 1 & 2: Start Game -> create match
+    # Step 1: Start Game -> create match
     app.sidebar.radio[0].set_value("Start Game").run()
     next(b for b in app.button if b.label == "Start a new game").click().run()
     assert app.session_state["game"] is not None
     gid = app.session_state["game"].game_id
 
-    # Step 3: Camera/Board -> detect fake camera 1 & capture board frame
-    app.sidebar.radio[0].set_value("Camera/Board").run()
-    next(b for b in app.button if b.label == "Detect Cameras").click().run()
-    next(b for b in app.button if b.label == "Capture Board Frame").click().run()
-    assert app.session_state["frame"] is not None
-
-    # Step 4: Calibration -> 4 fake clicks -> Apply Calibration
-    app.sidebar.radio[0].set_value("Calibration").run()
-    # Trigger remaining fake clicks if component yielded 1 per rerun
-    for _ in range(4):
-        pts = app.session_state["calib_points"] if "calib_points" in app.session_state else []
-        if len(pts) >= 4:
-            break
-        app.run()
-    next(b for b in app.button if b.label == "Apply Calibration").click().run()
+    # Step 2: Live Detection -> press Start -> auto-calibrate over 24 frames & lock board
+    app.sidebar.radio[0].set_value("Live Detection").run()
+    assert not app.exception
+    next(b for b in app.button if b.label == "▶ Start").click().run()
+    assert not app.exception
     assert app.session_state["calibration"] is not None
     assert app.session_state["pipeline"] is not None
 
-    # Step 5: Live Detection -> Analyze Frame cleanly (no shot yet -> NO_SHOT state!)
-    app.sidebar.radio[0].set_value("Live Detection").run()
-    assert not app.exception
-    next(b for b in app.button if "Analyze Frame" in b.label).click().run()
-    assert app.session_state["last_result"] is not None
-    assert app.session_state["last_result"].ui_state == "NO_SHOT"
-
-    # Simulate 1 verified shot on pipeline -> check Shot Result & Match Results & Game History
+    # Step 3: Simulate 1 verified shot on pipeline -> check Shot Result & Match Results & Game History
     pipe = app.session_state["pipeline"]
     for _ in range(4):
         pipe.process_board_view(make_board(striker=(300, 520), coins=[("black", (140, 140)), ("white", (430, 430))]))

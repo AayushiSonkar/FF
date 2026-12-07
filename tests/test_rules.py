@@ -129,7 +129,7 @@ def test_queen_not_covered_flags_needs_review():
 def test_queen_covered_in_same_shot_passes():
     from src.rules.rule_engine import all_rules
     engine = RuleEngine(all_rules())
-    shot = make_shot(pocketed_coins=["queen", "black"])
+    shot = make_shot(pocketed_coins=["queen", "black"], coins_before=2, coins_after=0)
     verdict = engine.evaluate(RuleContext(shot))
     assert status_of(verdict, "R005") == STATUS_PASS
     assert verdict.result == RESULT_VALID

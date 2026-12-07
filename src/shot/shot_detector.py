@@ -69,6 +69,9 @@ class ShotInfo:
     locked_settled_frames: int = 0
     evidence_confidence: float = 1.0
     striker_end_velocity: Tuple[float, float] = (0.0, 0.0)
+    striker_travel_px: float = 0.0
+    coins_before_by_color: Dict[str, int] = field(default_factory=dict)
+    coins_after_by_color: Dict[str, int] = field(default_factory=dict)
 
     @property
     def duration_frames(self) -> int:
@@ -92,8 +95,10 @@ class ShotDetector:
         self._ready_coin_ids: List[int] = []
         self._ready_coin_positions: Dict[int, Point] = {}
         self._ready_coin_kinds: Dict[int, str] = {}
+        self._ready_coin_counts_by_color: Dict[str, int] = {"black": 0, "white": 0, "queen": 0}
         self._ready_baseline_side: str = "unknown"
         self._ready_positions_history: List[Point] = []  # for stable classification
+        self._ready_color_count_history: List[Dict[str, int]] = []
         self._ready_still_frames: int = 0
         self._start_timestamp: str = ""
 
@@ -104,6 +109,8 @@ class ShotDetector:
         self._moved_coins: set = set()
         self._max_striker_speed = 0.0
         self._max_striker_disp = 0.0
+        self._pending_teleport_pos: Optional[Point] = None
+        self._settle_color_count_history: List[Dict[str, int]] = []
         self._ready_settled_count = 0
         self._striker_id: Optional[int] = None
         self._start_striker_id: Optional[int] = None
@@ -111,6 +118,7 @@ class ShotDetector:
         self._last_striker_vel: Tuple[float, float] = (0.0, 0.0)
         self._start_striker_pos: Optional[Point] = None
         self._coin_ids_before: List[int] = []
+        self._coin_counts_before_by_color: Dict[str, int] = {"black": 0, "white": 0, "queen": 0}
         self._coin_ids_seen: set = set()
         self._coin_seen_frames: Dict[int, int] = {}
         self._coin_kinds: Dict[int, str] = {}
@@ -123,27 +131,48 @@ class ShotDetector:
         self._frame_drop_detected: bool = False
         self._last_frame_index: Optional[int] = None
 
-    def reset(self) -> None:
+    def reset(self, *, reset_shot_count: bool = False) -> None:
         self.state = ShotState.READY
-        self.shot_count = 0
+        if reset_shot_count:
+            self.shot_count = 0
         self._reset_cycle()
         self._ready_striker_pos = None
         self._ready_coin_ids = []
+        self._ready_coin_positions = {}
+        self._ready_coin_kinds = {}
+        self._ready_coin_counts_by_color = {"black": 0, "white": 0, "queen": 0}
+        self._ready_color_count_history = []
         self._ready_baseline_side = "unknown"
         self._ready_positions_history = []
         self._ready_still_frames = 0
         self._start_timestamp = ""
 
     @staticmethod
+    def _median_color_counts(history: Sequence[Dict[str, int]], fallback: Dict[str, int]) -> Dict[str, int]:
+        if not history:
+            return dict(fallback)
+        out: Dict[str, int] = {}
+        for color in ("black", "white", "queen"):
+            vals = sorted(int(h.get(color, 0)) for h in history)
+            out[color] = vals[len(vals) // 2]
+        return out
+
+    @staticmethod
+    def _count_colors(tracks: Sequence[Track]) -> Dict[str, int]:
+        counts = {"black": 0, "white": 0, "queen": 0}
+        for c in tracks:
+            k = str(getattr(c, "kind", "") or "").lower().replace("coin_", "")
+            if k in counts:
+                counts[k] += 1
+        return counts
+
+    @staticmethod
     def _pick_striker(tracks: Sequence[Track]) -> Optional[Track]:
-        strikers = [t for t in tracks if t.group == "striker"]
-        if not strikers:
-            return None
-        # Prefer currently visible striker tracks; fall back to most-hits only if none visible
-        visible_strikers = [t for t in strikers if t.visible]
+        # Strictly require an actively visible striker detection; never revive invisible ghosts.
+        visible_strikers = [t for t in tracks if t.group == "striker" and t.visible]
         if visible_strikers:
             return max(visible_strikers, key=lambda t: t.hits)
-        return max(strikers, key=lambda t: t.hits)
+        return None
 
     def update(self, tracks: Sequence[Track], frame_index: int) -> Optional[ShotInfo]:
         """Call once per frame. Returns ShotInfo when a shot ends, otherwise None."""
@@ -160,11 +189,18 @@ class ShotDetector:
             return self._update_ready(striker, visible_coins, frame_index)
 
         if striker is not None and striker.visible:
-            self._striker_id = striker.track_id
-            self._last_striker_pos = striker.position
-            if striker.speed >= 2.0:
-                self._last_striker_vel = getattr(striker, "velocity", (0.0, 0.0))
-            self._max_striker_speed = max(self._max_striker_speed, striker.speed)
+            step_jump = (
+                distance(self._last_striker_pos, striker.position)
+                if self._last_striker_pos is not None
+                else 0.0
+            )
+            # Defer position/speed history update on >145px single-frame teleports inside STRIKER_MOVING
+            if not (self.state == ShotState.STRIKER_MOVING and step_jump > 145.0):
+                self._striker_id = striker.track_id
+                self._last_striker_pos = striker.position
+                if striker.speed >= 2.0:
+                    self._last_striker_vel = getattr(striker, "velocity", (0.0, 0.0))
+                self._max_striker_speed = max(self._max_striker_speed, striker.speed)
         for coin in visible_coins:
             self._coin_ids_seen.add(coin.track_id)
             self._coin_seen_frames[coin.track_id] = self._coin_seen_frames.get(coin.track_id, 0) + 1
@@ -202,6 +238,13 @@ class ShotDetector:
             self._ready_coin_ids = [c.track_id for c in coins]
             self._ready_coin_positions = {c.track_id: c.position for c in coins}
             self._ready_coin_kinds = {c.track_id: c.kind for c in coins}
+            cur_color_counts = self._count_colors(coins)
+            self._ready_color_count_history.append(cur_color_counts)
+            if len(self._ready_color_count_history) > 5:
+                self._ready_color_count_history = self._ready_color_count_history[-5:]
+            self._ready_coin_counts_by_color = self._median_color_counts(
+                self._ready_color_count_history, cur_color_counts
+            )
             # Track recent ready positions (5-frame window matches locked_pos median)
             self._ready_positions_history.append(striker.position)
             if len(self._ready_positions_history) > 5:
@@ -218,7 +261,7 @@ class ShotDetector:
         # ignore this motion and do NOT start a shot.
         # Note: baseline_side may be "unknown" here (wrong placement) – that is handled downstream
         # by the rule engine (R002 foul). We only block shots where the striker was NEVER settled.
-        if self._ready_still_frames < 2 or self._ready_striker_pos is None:
+        if self._ready_still_frames < 3 or self._ready_striker_pos is None:
             return None
 
         # Guard against hand-carrying:
@@ -266,6 +309,7 @@ class ShotDetector:
         prev_settled_frames = self._ready_still_frames
         prev_ready_positions = dict(self._ready_coin_positions)
         prev_ready_kinds = dict(self._ready_coin_kinds)
+        prev_ready_color_counts = dict(self._ready_coin_counts_by_color)
         self._reset_cycle()
         self.state = ShotState.STRIKER_MOVING
         self._ready_settled_count = prev_settled_frames
@@ -277,6 +321,7 @@ class ShotDetector:
         self._last_striker_vel = getattr(striker, "velocity", (0.0, 0.0))
         self._start_striker_pos = locked_pos
         self._coin_ids_before = list(self._ready_coin_ids) or [c.track_id for c in coins]
+        self._coin_counts_before_by_color = prev_ready_color_counts if self._ready_coin_ids else self._count_colors(coins)
         self._coin_ids_seen = set(self._coin_ids_before)
         # Preserve pre-shot ready positions for coins that may already jump/vanish on the launch frame
         for tid in self._coin_ids_before:
@@ -303,6 +348,7 @@ class ShotDetector:
         self._shot_baseline_side = locked_side
         # Clear ready history for next shot
         self._ready_positions_history = []
+        self._ready_color_count_history = []
         self._ready_baseline_side = "unknown"
         self._ready_still_frames = 0
         return None
@@ -310,9 +356,30 @@ class ShotDetector:
     def _update_striker_moving(self, striker: Optional[Track], coins: List[Track], frame_index: int) -> Optional[ShotInfo]:
         striker_gone = striker is None or striker.track_id != self._start_striker_id or not striker.visible
         disp = 0.0
+        teleport_pending = False
         if self._start_striker_pos and striker and striker.visible:
             disp = distance(self._start_striker_pos, striker.position)
-            self._max_striker_disp = max(self._max_striker_disp, disp)
+            step_jump = (
+                distance(self._last_striker_pos, striker.position)
+                if self._last_striker_pos is not None
+                else 0.0
+            )
+            if self._pending_teleport_pos is not None:
+                if disp < 35.0:
+                    # Snapped back to start: single-frame detector teleport glitch
+                    self._pending_teleport_pos = None
+                    self._max_striker_disp = disp
+                    self._last_striker_pos = striker.position
+                else:
+                    self._pending_teleport_pos = None
+                    self._last_striker_pos = striker.position
+                    self._max_striker_disp = max(self._max_striker_disp, disp)
+            elif step_jump > 145.0:
+                # Hold 1 frame before committing an extreme single-frame jump
+                self._pending_teleport_pos = striker.position
+                teleport_pending = True
+            else:
+                self._max_striker_disp = max(self._max_striker_disp, disp)
 
         # Cancel striker handoff / baseline pickup (e.g. P1 -> P2 turn transfer) before committing a shot
         if (
@@ -349,14 +416,42 @@ class ShotDetector:
             and distance(self._last_coin_positions[tid], self._coin_start_positions[tid]) > 10.0
             for tid in self._moved_coins
         )
-        # Require real striker involvement even when a coin moved (>10px): a stationary striker
-        # jittering <10px cannot trigger a phantom shot from a single noisy coin offset.
+        # Require substantial striker displacement (blocks 1-frame noisy jitter from inventing a shot):
+        # Genuine flicks either move striker >= 28px, disturb coins while moving striker >= 16px,
+        # or vanish rapidly into a pocket after moving >= 22px.
         is_real_shot = (
-            (real_coin_displaced and self._max_striker_disp >= 10.0)
-            or self._max_striker_disp >= 22.0
-            or (self._max_striker_speed >= 7.0 and self._max_striker_disp >= 16.0)
-            or (striker_gone and self._max_striker_speed >= 5.0 and self._max_striker_disp >= 16.0)
+            (real_coin_displaced and self._max_striker_disp >= 16.0)
+            or (not teleport_pending and self._max_striker_disp >= 28.0)
+            or (striker_gone and self._max_striker_speed >= 6.0 and self._max_striker_disp >= 22.0)
         )
+
+        # If a single-frame jitter jumped and snapped straight back to start with no coin motion,
+        # clear transient displacement rather than committing on the snap-back frame.
+        if (
+            is_real_shot
+            and not striker_gone
+            and striker is not None
+            and self._start_striker_pos is not None
+            and not real_coin_displaced
+            and distance(striker.position, self._start_striker_pos) < 18.0
+        ):
+            self._max_striker_disp = distance(striker.position, self._start_striker_pos)
+            is_real_shot = False
+
+        # Ignore horizontal adjustment slides that stay strictly inside the starting baseline without disturbing any coins
+        if (
+            is_real_shot
+            and not striker_gone
+            and striker is not None
+            and not real_coin_displaced
+            and self._shot_baseline_side in ("player1", "player2")
+            and get_striker_baseline_side(striker.position) == self._shot_baseline_side
+            and self._start_striker_pos is not None
+            and abs(striker.position[1] - self._start_striker_pos[1]) < 20.0
+            and self._max_striker_speed < 12.0
+            and disp < 120.0
+        ):
+            is_real_shot = False
 
         if is_real_shot:
             self.state = ShotState.OBJECTS_MOVING
@@ -435,9 +530,11 @@ class ShotDetector:
             # Ignore a 1-frame low-speed glitch once the board has mostly settled (>=2 still frames)
             if not (self._still_frames >= 2 and not high_motion and self._motion_streak < 2):
                 self._still_frames = 0
+                self._settle_color_count_history = []
         else:
             self._motion_streak = 0
             self._still_frames += 1
+            self._settle_color_count_history.append(self._count_colors(coins))
 
         timed_out = frame_index - self._start_frame > self.params.max_shot_frames
         if self._still_frames >= self.params.stop_frames or timed_out:
@@ -445,7 +542,7 @@ class ShotDetector:
         return None
 
     def _detect_pocketed_coins(
-        self, candidate_ids: Sequence[int], visible_coins: Sequence[Track]
+        self, candidate_ids: Sequence[int], visible_coins: Sequence[Track], frame_index: int = -1
     ) -> Tuple[List[str], List[Dict]]:
         """Evaluate vanished coin tracks against pocket proximity and fast-shot trajectory."""
         pockets = pocket_centers(BOARD_VIEW_SIZE)
@@ -506,6 +603,9 @@ class ShotDetector:
                 continue
             last_vel = self._coin_velocities.get(tid) or implied_velocities.get(tid, (0.0, 0.0))
             last_f = self._coin_last_seen_frame.get(tid, -1)
+            # Require at least 2 consecutive missing frames before declaring pocketed
+            if frame_index >= 0 and last_f >= 0 and (frame_index - last_f) < 2:
+                continue
 
             # Skip if a non-vanished track also spawned right at this disappearance point
             pred_next = (last_pos[0] + last_vel[0], last_pos[1] + last_vel[1])
@@ -537,29 +637,22 @@ class ShotDetector:
 
             is_preexisting = tid in preexisting_chain
             if not is_preexisting:
-                # Non-preexisting tracks must appear stably outside the pocket zone and
-                # clearly travel inward into pocket reach (rejects corner shadow flickers).
-                if (
-                    seen_frames < 3
-                    or first_dist <= pr * 2.5
-                    or (first_dist - min_dist) < 18.0
-                    or min_dist > pr * 2.0
-                ):
-                    continue
-                # Deduplicate transient detections disappearing at the exact same corner spot
-                if any(
-                    p_idx == nearest_idx and distance(last_pos, claimed_pos) < 20.0
-                    for p_idx, claimed_pos in seen_pocket_claims
-                ):
-                    continue
+                # Strictly require pre-shot detection before declaring a pocket (Req 4).
+                continue
 
             evidence_type: Optional[str] = None
             eval_dist = min_dist
-            if min_dist <= pr * 1.65:
+            to_px = nearest_pocket[0] - last_pos[0]
+            to_py = nearest_pocket[1] - last_pos[1]
+            vel_toward_pocket = (last_vel[0] * to_px + last_vel[1] * to_py) > 0.0
+            moved_towards_pocket = (
+                inward_travel >= 4.0
+                or (spd >= 2.0 and vel_toward_pocket)
+                or (tid in self._moved_coins and inward_travel >= 1.5)
+            )
+            if min_dist <= pr * 1.65 and (moved_towards_pocket or min_dist <= pr * 0.85):
                 evidence_type = "near_pocket"
-            elif min_dist <= pr * 2.05 and (
-                tid in self._moved_coins or inward_travel >= 8.0 or spd >= 2.0
-            ):
+            elif min_dist <= pr * 2.05 and moved_towards_pocket:
                 evidence_type = "near_pocket"
             elif spd >= 4.0 and min_dist <= pr * 4.5:
                 proj_pts = [
@@ -608,7 +701,32 @@ class ShotDetector:
 
         lost_ids = sorted(set(self._coin_ids_before) - visible_ids)
         candidate_pocket_ids = sorted((set(self._coin_ids_before) | self._coin_ids_seen) - visible_ids)
-        pocketed_coins, pocketed_details = self._detect_pocketed_coins(candidate_pocket_ids, coins)
+        pocketed_coins, pocketed_details = self._detect_pocketed_coins(
+            candidate_pocket_ids, coins, frame_index=frame_index
+        )
+        settled_after_by_color = self._median_color_counts(
+            self._settle_color_count_history, self._count_colors(coins)
+        )
+        # Cross-check settled per-color coin counts before vs after shot to suppress duplicate pocket artifacts
+        if sum(self._coin_counts_before_by_color.values()) > 0 and pocketed_coins:
+            allowed_drops = {
+                c: max(0, self._coin_counts_before_by_color.get(c, 0) - settled_after_by_color.get(c, 0))
+                for c in ("black", "white", "queen")
+            }
+            filtered_coins: List[str] = []
+            filtered_details: List[Dict] = []
+            used_per_color = {"black": 0, "white": 0, "queen": 0}
+            for kind_str, detail in zip(pocketed_coins, pocketed_details):
+                if kind_str in used_per_color:
+                    if used_per_color[kind_str] < allowed_drops.get(kind_str, 0):
+                        used_per_color[kind_str] += 1
+                        filtered_coins.append(kind_str)
+                        filtered_details.append(detail)
+                else:
+                    filtered_coins.append(kind_str)
+                    filtered_details.append(detail)
+            pocketed_coins = filtered_coins
+            pocketed_details = filtered_details
 
         self.shot_count += 1
         completion_ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -644,6 +762,9 @@ class ShotDetector:
                 round(float(self._last_striker_vel[0]), 2),
                 round(float(self._last_striker_vel[1]), 2),
             ),
+            striker_travel_px=round(float(self._max_striker_disp), 1),
+            coins_before_by_color=dict(self._coin_counts_before_by_color),
+            coins_after_by_color=settled_after_by_color,
         )
         self.state = ShotState.READY
         self._reset_cycle()
@@ -651,6 +772,8 @@ class ShotDetector:
         self._ready_coin_ids = []
         self._ready_coin_positions = {}
         self._ready_coin_kinds = {}
+        self._ready_coin_counts_by_color = {"black": 0, "white": 0, "queen": 0}
+        self._ready_color_count_history = []
         self._ready_still_frames = 0
         self._ready_baseline_side = "unknown"
         return info

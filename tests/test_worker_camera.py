@@ -133,11 +133,13 @@ def test_real_worker_reads_a_video_file_end_to_end(tmp_path):
 
 
 # ---------------------------------------------------------------- Streamlit wiring (fake WorkerCamera)
-def test_streamlit_uses_the_worker_with_the_selected_index_and_backend(monkeypatch):
+def test_streamlit_uses_the_worker_with_the_selected_index_and_backend(monkeypatch, tmp_path):
     import numpy as np
     from streamlit.testing.v1 import AppTest
 
+    from src import config
     import src.camera.worker_camera as worker_module
+    from src.game_manager import create_game
 
     created = []
 
@@ -153,19 +155,19 @@ def test_streamlit_uses_the_worker_with_the_selected_index_and_backend(monkeypat
         def release(self):
             pass
 
+    monkeypatch.setattr(config, "GAMES_DIR", tmp_path)
     monkeypatch.setenv("FAIRSTRIKE_CAMERA_MODE", "worker")
     monkeypatch.setattr(worker_module, "WorkerCamera", FakeWorker)
     app_path = str(Path(__file__).resolve().parents[1] / "src" / "app" / "streamlit_app.py")
     app = AppTest.from_file(app_path, default_timeout=30)
     app.run()
-    app.sidebar.radio[0].set_value("Camera/Board").run()
+    app.session_state["game"] = create_game(tmp_path, player1_name="P1", player2_name="P2")
+    app.sidebar.radio[0].set_value("Live Detection").run()
     app.session_state.camera_manual_index = 1
     app.run()
-    next(b for b in app.button if b.label == "Test Selected Camera").click().run()
+    next(b for b in app.button if b.label == "🔌 Test Video Stream").click().run()
     from src.camera.worker_camera import default_worker_backend
 
     assert created and created[0][0] == 1                       # the selected index, not 0
     assert created[0][1] == default_worker_backend().name       # MSMF on Windows, OpenCV default elsewhere
     assert any("real frame" in s.value for s in app.success)
-    next(b for b in app.button if b.label == "Capture Board Frame").click().run()
-    assert app.session_state.frame is not None and int(app.session_state.frame.mean()) == 123

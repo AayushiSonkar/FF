@@ -34,14 +34,18 @@ import numpy as np  # noqa: E402
 import streamlit as st  # noqa: E402
 
 from src import config  # noqa: E402
-from src.board.board_calibration import BOARD_VIEW_SIZE, compute_calibration, evaluate_striker_baseline  # noqa: E402
-from src.board.board_capture import board_calibrated_path, save_board_frame, save_image  # noqa: E402
-from src.board.board_detection import detect_board, draw_board_detection_debug  # noqa: E402
-from src.board.board_selection import (  # noqa: E402
-    draw_corners_preview,
-    save_corners,
-    validate_corners,
+from src.board.auto_calibration import (  # noqa: E402
+    CALIBRATION_STATUS_LOST,
+    CALIBRATION_STATUS_OK,
+    CALIBRATION_STATUS_RECALIBRATING,
+    CALIBRATION_STATUS_REFINING,
+    AutoCalibrationConfig,
+    BoardHealthMonitor,
+    auto_calibrate_from_camera,
+    persist_locked_calibration,
 )
+from src.board.board_calibration import BOARD_VIEW_SIZE, compute_calibration, evaluate_striker_baseline  # noqa: E402
+from src.board.board_validator import validate_board_view  # noqa: E402
 from src.board.replay_3d import render_isometric_board  # noqa: E402
 from src.camera.camera_manager import (  # noqa: E402
     SOURCE_KIND_INDEX,
@@ -72,6 +76,7 @@ from src.game_manager import (  # noqa: E402
 from src.objects.detection_common import Detection, sample_color_reference  # noqa: E402
 from src.pipeline import FairStrikePipeline  # noqa: E402
 from src.workflow_state import (  # noqa: E402
+    ALL_PAGES,
     PAGE_GROUPS,
     SessionStage,
     calibration_ready,
@@ -80,11 +85,10 @@ from src.workflow_state import (  # noqa: E402
     compute_stage,
     detection_ready,
     next_step_info,
-    transition_apply_calibration,
     transition_camera_changed,
     transition_create_match,
     transition_end_match,
-    transition_new_board_frame,
+    transition_recalibrate,
     transition_select_players,
     transition_start_live,
     transition_stop_camera,
@@ -104,25 +108,7 @@ from src.player_manager import (  # noqa: E402
 from src.rules.rule_engine import RuleEngine  # noqa: E402
 from src.turn_manager import TurnManager  # noqa: E402
 
-PAGES = [
-    "Home",
-    "Login / Register",
-    "Player Profile",
-    "Player Management",
-    "Start Game",
-    "Camera/Board",
-    "Calibration",
-    "Live Detection",
-    "Scoreboard & Turn",
-    "Shot Result",
-    "Foul Result",
-    "Match Results",
-    "Evidence",
-    "Game History",
-    "Player Statistics",
-    "Firebase Status",
-    "Settings/About",
-]
+PAGES = list(ALL_PAGES)
 
 HONESTY_NOTE = (
     "Prototype testing was performed using a simulated/digital carrom-board environment "
@@ -140,8 +126,8 @@ IRIUN_NOTE = (
     "(3) Connect phone via USB or same Wi-Fi. (4) Select index 1 or 2 below and click Test."
 )
 AUTO_BACKEND = "Auto (try all backends)"
-PREVIEW_MAX_FRAMES = 900
-CALIBRATION_DISPLAY_WIDTH = 700
+AUTO_CALIB_PREVIEW_PAUSE_SEC = 1.5
+AUTO_CALIB_MAX_ATTEMPTS = 2
 PERSISTENT_KEYS = (
     "camera_kind",
     "camera_url",
@@ -170,6 +156,9 @@ def init_state() -> None:
         "camera_status": "Not tested",
         "preview_active": False,
         "live_active": False,
+        "auto_calib_active": False,
+        "auto_calib_error": "",
+        "auto_calib_debug_overlay": None,
         "capture_request": False,
         "camera_manual_index": config.CAMERA_INDEX,
         "camera_url": "",
@@ -181,9 +170,6 @@ def init_state() -> None:
         "striker_color_reference": None,
         "black_color_reference": None,
         "white_color_reference": None,
-        "color_sample_target": None,
-        "color_sample_version": 0,
-        "color_sample_signature": None,
         "selected_history_game": None,
         "logged_in_player": None,
         "selected_player1": "Player 1",
@@ -212,36 +198,35 @@ def need_game() -> bool:
     return True
 
 
+def _build_pipeline_for_game(game, calib) -> FairStrikePipeline:
+    tm = TurnManager.from_game(
+        game,
+        require_queen_cover=getattr(game, "require_queen_cover", True),
+    )
+    st.session_state.turn_manager = tm
+    return FairStrikePipeline(
+        calib,
+        game,
+        firestore=st.session_state.get("firestore"),
+        queen_color_reference=st.session_state.get("queen_color_reference"),
+        striker_color_reference=st.session_state.get("striker_color_reference"),
+        black_color_reference=st.session_state.get("black_color_reference"),
+        white_color_reference=st.session_state.get("white_color_reference"),
+        turn_manager=tm,
+    )
+
+
 def need_pipeline() -> bool:
     if not need_game():
-        st.button("🎮 Start a New Game ➔", on_click=set_page, args=("Start Game",), key="btn_calib_goto_start", type="primary")
         return False
     if detection_ready(st.session_state):
         return True
     if st.session_state.pipeline is None:
         if camera_ready(st.session_state) and calibration_ready(st.session_state):
             calib = st.session_state.get("calibration")
-            game = st.session_state.game
-            tm = TurnManager.from_game(
-                game,
-                require_queen_cover=getattr(game, "require_queen_cover", True),
-            )
-            st.session_state.turn_manager = tm
-            st.session_state.pipeline = FairStrikePipeline(
-                calib,
-                game,
-                firestore=st.session_state.get("firestore"),
-                queen_color_reference=st.session_state.get("queen_color_reference"),
-                striker_color_reference=st.session_state.get("striker_color_reference"),
-                black_color_reference=st.session_state.get("black_color_reference"),
-                white_color_reference=st.session_state.get("white_color_reference"),
-                turn_manager=tm,
-            )
+            st.session_state.pipeline = _build_pipeline_for_game(st.session_state.game, calib)
             return True
-        if not camera_ready(st.session_state):
-            st.warning("Camera/board frame is not captured yet. Capture or upload a frame on Camera/Board, then calibrate.")
-        else:
-            st.warning("Please calibrate the board first (Calibration page).")
+        st.warning("Board calibration not locked yet. Press ▶ Start on Live Detection to auto-calibrate.")
         return False
     return detection_ready(st.session_state)
 
@@ -341,8 +326,6 @@ def render_sidebar() -> str:
         "Player Profile": "Player Profile",
         "Player Management": "Player Roster",
         "Start Game": "Start Match",
-        "Camera/Board": "Camera / Board",
-        "Calibration": "Calibration",
         "Live Detection": "Live Umpiring",
         "Scoreboard & Turn": "Scoreboard & Turn",
         "Shot Result": "Shot Result",
@@ -682,7 +665,7 @@ def page_start_game() -> None:
             if st.session_state.get("pipeline") is not None:
                 calib_msg = "✅ Verified board calibration on current frame reused and ready!"
             else:
-                calib_msg = "Next step: capture a board frame on Camera/Board and calibrate the 4 corners."
+                calib_msg = "Next step: open Live Umpiring and press Start to auto-calibrate."
 
             st.success(f"New match initialized: `{st.session_state.game.game_id}` ({p1_name} vs {p2_name}). {calib_msg}")
 
@@ -698,22 +681,19 @@ def page_start_game() -> None:
             sc3.metric("Current Turn", game.current_player_name)
             sc4.metric("Total Shots Logged", len(game.shots))
 
-            # Turn & Score management buttons
-            st.caption("Real-Time Turn Management & Manual Score Overrides:")
-            t_col1, t_col2, t_col3, t_col4 = st.columns(4)
-            if t_col1.button(f"+1 Pt ({game.player1_name})", use_container_width=True):
-                game.add_score("player1", 1)
+            # Turn & Match management buttons
+            st.caption("Match Controls (scoring is strictly recorded via TurnManager & Shot Ledger):")
+            t_col1, t_col2 = st.columns(2)
+            if t_col1.button("🔄 Switch Turn", use_container_width=True):
+                pipe = st.session_state.get("pipeline")
+                if pipe is not None and hasattr(pipe, "turn_manager"):
+                    pipe.turn_manager.switch_turn()
+                    game.current_turn = pipe.turn_manager.current_turn
+                else:
+                    game.switch_turn()
                 save_game(game)
                 st.rerun()
-            if t_col2.button(f"+1 Pt ({game.player2_name})", use_container_width=True):
-                game.add_score("player2", 1)
-                save_game(game)
-                st.rerun()
-            if t_col3.button("🔄 Switch Turn", use_container_width=True):
-                game.switch_turn()
-                save_game(game)
-                st.rerun()
-            if t_col4.button("🏁 End Match & Finalize", use_container_width=True):
+            if t_col2.button("🏁 End Match & Finalize", use_container_width=True):
                 ok, msg = transition_end_match(st.session_state, config.GAMES_DIR, st.session_state.firestore)
                 if game.status == "incomplete":
                     st.warning(msg)
@@ -723,12 +703,14 @@ def page_start_game() -> None:
                 st.rerun()
 
             st.write(f"**Storage Directory:** `{config.get_game_dir(game.game_id)}`")
-            if st.session_state.get("pipeline") is not None:
-                c_go1, c_go2 = st.columns([1.5, 1.0])
-                c_go1.button("📹 Start Live Umpiring ➔", on_click=set_page, args=("Live Detection",), key="btn_sg_start_live", type="primary", use_container_width=True)
-                c_go2.button("🔧 Review Board / Calibration", on_click=set_page, args=("Calibration",), key="btn_sg_review_calib", use_container_width=True)
-            else:
-                st.button("Continue to Camera / Board Setup ➔", on_click=set_page, args=("Camera/Board",), key="btn_sg_goto_cam", type="primary", use_container_width=True)
+            st.button(
+                "📹 Open Live Umpiring ➔",
+                on_click=set_page,
+                args=("Live Detection",),
+                key="btn_sg_start_live",
+                type="primary",
+                use_container_width=True,
+            )
         else:
             st.info("No active game session. Configure players and click 'Start a new game' to begin.")
 
@@ -749,93 +731,6 @@ def _scan_table(entries) -> list:
     return rows
 
 
-def _select_index_camera() -> None:
-    if st.button("Detect Cameras", use_container_width=True):
-        stop_camera_activity()
-        with st.spinner("Scanning camera indices 0-4 via OpenCV..."):
-            entries = st.session_state.scan_results = scan_cameras()
-        working = [e.index for e in entries if e.frame_ok]
-        if st.session_state.get("camera_select_index") not in [e.index for e in entries]:
-            st.session_state.camera_select_index = working[0] if working else entries[0].index
-        st.session_state.camera_status = "Not tested"
-    scan = st.session_state.scan_results
-    if scan is None:
-        st.caption("Press 'Detect Connected Cameras' to probe attached video capture devices.")
-        st.number_input("Camera index (manual)", min_value=0, max_value=10, key="camera_manual_index")
-        return
-    st.dataframe(_scan_table(scan), use_container_width=True)
-    st.selectbox(
-        "Select Camera",
-        [e.index for e in scan],
-        key="camera_select_index",
-        format_func=lambda i: f"Camera {i} — {next(e.status for e in scan if e.index == i)}",
-    )
-
-
-def _select_url_camera() -> None:
-    st.text_input(
-        "Camera Stream URL",
-        key="camera_url",
-        placeholder="http://192.168.1.X:4747/video",
-        help="Use this if your phone camera app exposes an MJPEG/RTSP stream over local network.",
-    )
-
-
-def _camera_selection_panel() -> None:
-    st.subheader("Video Source Selection")
-    st.info(PHONE_NOTE)
-
-    with st.expander("📱 How to connect Iriun Webcam & DroidCam", expanded=False):
-        st.markdown(
-            "**Connecting with Iriun Webcam (USB / Wi-Fi):**\n"
-            "1. **Phone:** Open **Iriun Webcam** app on Android or iOS.\n"
-            "2. **PC:** Install and open **Iriun Webcam for Windows** (from iriun.com).\n"
-            "3. **Link:** Connect via USB cable (recommended for zero lag) or connect both to the same Wi-Fi.\n"
-            "4. **FairStrike Setup:**\n"
-            "   - Select **'Windows camera (index)'** below.\n"
-            "   - Set Camera Index to **1** (or 2 if you have multiple cameras).\n"
-            "   - Set Backend to **DirectShow** or **Auto**.\n"
-            "   - Click **'Test Camera'** to verify!\n\n"
-            "**Connecting with DroidCam (Wi-Fi Stream URL):**\n"
-            "1. Open DroidCam on your phone and check the WiFi IP & port (e.g., `http://192.168.1.15:4747/video`).\n"
-            "2. Select **'Network camera URL'** below and enter the full stream URL.\n"
-            "3. Click **'Test Camera'**."
-        )
-
-    st.radio("Camera source kind", [SOURCE_KIND_INDEX, SOURCE_KIND_URL], key="camera_kind", horizontal=True)
-    if st.session_state.camera_kind == SOURCE_KIND_URL:
-        _select_url_camera()
-    else:
-        _select_index_camera()
-
-    source = selected_source()
-    if source is not None:
-        if st.session_state.get("workflow_camera_source") is None:
-            st.session_state["workflow_camera_source"] = str(source)
-        elif st.session_state["workflow_camera_source"] != str(source):
-            transition_camera_changed(st.session_state, source)
-        names = [AUTO_BACKEND] + [b.name for b in candidate_backends(source)]
-        st.selectbox("OpenCV Capture Backend", names, key="camera_backend_choice")
-        st.write(
-            f"**Selected Source:** `{source}` | "
-            f"**Type:** `{source_kind(source)}` | "
-            f"**Status:** {st.session_state.camera_status}"
-        )
-
-
-def _camera_buttons() -> None:
-    c_test, c_start, c_stop, c_cap = st.columns(4)
-    if c_test.button("Test Selected Camera", on_click=stop_camera_activity, use_container_width=True):
-        _test_selected_camera()
-    c_start.button("Start Preview", on_click=lambda: st.session_state.update(preview_active=True, live_active=False), use_container_width=True)
-    c_stop.button("Stop Camera", on_click=stop_camera_activity, use_container_width=True)
-    c_cap.button(
-        "Capture Board Frame",
-        on_click=lambda: st.session_state.update(preview_active=False, live_active=False, capture_request=True),
-        use_container_width=True,
-    )
-
-
 def _test_selected_camera() -> None:
     manager = build_manager()
     if manager is None:
@@ -849,446 +744,6 @@ def _test_selected_camera() -> None:
     st.session_state.camera_status = f"Connected ({manager.backend_name})"
     st.success(f"Connected! Received real frame: {frame.shape[1]}x{frame.shape[0]} via {manager.backend_name}.")
     st.image(frame, channels="BGR", width=580, caption="Camera Verification Frame")
-
-
-def _handle_capture_request() -> None:
-    if not st.session_state.capture_request:
-        return
-    st.session_state.capture_request = False
-    manager = build_manager()
-    if manager is None:
-        return
-    frame = manager.capture_once()
-    if frame is None:
-        st.session_state.camera_status = "No frame received"
-        st.error(manager.last_error)
-        return
-    st.session_state["workflow_camera_source"] = str(manager.source)
-    transition_new_board_frame(
-        st.session_state,
-        frame,
-        f"camera {manager.source} ({manager.backend_name})",
-    )
-    st.session_state.calib_points = []
-    st.session_state.calib_last_click = None
-    st.session_state.camera_status = f"Connected ({manager.backend_name})"
-    st.success("Board frame captured successfully.")
-
-
-def _run_preview() -> None:
-    manager = build_manager()
-    if manager is None:
-        st.session_state.preview_active = False
-        return
-    status, holder = st.empty(), st.empty()
-    try:
-        status.info("Initializing camera feed...")
-        if not manager.start():
-            st.session_state.camera_status = "No frame received"
-            status.error(manager.last_error)
-            return
-        st.session_state.camera_status = f"Connected ({manager.backend_name})"
-        status.success(f"Preview active on camera {manager.source} ({manager.backend_name}). Press 'Stop Camera' to exit.")
-        for _ in range(PREVIEW_MAX_FRAMES):
-            frame = manager.read_frame()
-            if frame is None:
-                status.error(manager.last_error)
-                break
-            holder.image(frame, channels="BGR", width=580)
-            time.sleep(0.03)
-        else:
-            status.info("Preview timeout reached. Press 'Start Preview' to resume.")
-    finally:
-        manager.release()
-        try:
-            st.session_state.preview_active = False
-        except Exception:
-            pass
-
-
-def _upload_controls() -> None:
-    st.subheader("Upload Existing Board Image")
-    uploaded = st.file_uploader(
-        "Upload a carrom board screenshot or photograph (JPG / PNG)",
-        type=["jpg", "jpeg", "png"],
-    )
-    if uploaded is not None and st.button("Use Uploaded Image", use_container_width=True):
-        image = decode_upload(uploaded)
-        if image is None:
-            st.error("Failed to decode uploaded image file.")
-        else:
-            transition_new_board_frame(st.session_state, image, f"uploaded file ({uploaded.name})")
-            st.session_state.calib_points = []
-            st.session_state.calib_last_click = None
-            st.success("Board image successfully loaded.")
-
-
-def _captured_frame_panel() -> None:
-    frame = st.session_state.frame
-    if frame is None:
-        st.info("No board frame in memory. Capture a frame or upload an image above.")
-        return
-    st.subheader("Current Working Board Frame")
-    st.image(
-        frame,
-        channels="BGR",
-        width=580,
-        caption=f"Source: {st.session_state.frame_source} ({frame.shape[1]}x{frame.shape[0]})",
-    )
-    s_col, c_col = st.columns(2)
-    if s_col.button("Save Frame to Match Directory", key="btn_save_frame_match", use_container_width=True):
-        if need_game():
-            path = save_board_frame(frame, st.session_state.game.game_id)
-            st.success(f"Saved: {path}")
-    c_col.button("Proceed to Calibration ➔", on_click=set_page, args=("Calibration",), key="btn_cam_proceed_to_calib", use_container_width=True)
-
-
-def page_camera_board() -> None:
-    st.header("Camera & Board Setup")
-    st.caption("Select a video stream or camera index, inspect frames, and capture the board view.")
-
-    col_ctrl, col_frame = st.columns([1.1, 1.3])
-    with col_ctrl:
-        _camera_selection_panel()
-        _camera_buttons()
-        _handle_capture_request()
-        _upload_controls()
-    with col_frame:
-        _captured_frame_panel()
-
-    if st.session_state.preview_active:
-        _run_preview()
-
-
-# ------------------------------------------------------------------ PAGE 4: CALIBRATION
-def _apply_calibration(frame: np.ndarray, corners: list) -> None:
-    ok, msg = transition_apply_calibration(st.session_state, frame, corners)
-    if not ok:
-        st.error(msg)
-        return
-
-    calibration = st.session_state.calibration
-    from src.board.board_validator import validate_board_view
-    board_view = calibration.warp(frame)
-    val = validate_board_view(board_view)
-    if not val.valid:
-        st.warning(
-            f"⚠️ **Carrom board not detected.** {val.message}\n\n"
-            "Please adjust the camera or upload a valid board image."
-        )
-    st.success("Calibration saved! The board view is ready for object detection.")
-
-
-def _reset_calibration_points() -> None:
-    st.session_state.calib_points = []
-    st.session_state.calib_last_click = None
-    st.session_state.calib_message = ""
-    st.session_state.calib_widget_version = st.session_state.get("calib_widget_version", 0) + 1
-
-
-def _calibration_auto_detect(frame: np.ndarray) -> None:
-    if st.button("Auto-Detect Corners (Hough Line Transform)", use_container_width=True):
-        result = detect_board(frame)
-        st.session_state.board_detect_debug = draw_board_detection_debug(frame, result)
-        if result.found:
-            st.session_state.calib_points = [[float(x), float(y)] for x, y in result.corners]
-            st.session_state.calib_last_click = None
-            st.session_state.calib_message = f"{result.message} Verify the 4 points on preview."
-            st.session_state.calib_widget_version = st.session_state.get("calib_widget_version", 0) + 1
-            st.rerun()
-        else:
-            st.session_state.calib_message = result.message
-
-
-def _calibration_saved_panel(frame: np.ndarray) -> None:
-    from src.board.click_calibration import find_saved_calibrations
-
-    saved = find_saved_calibrations()
-    if not saved:
-        return
-    with st.expander("Reuse Saved Calibration from Previous Match"):
-        chosen = st.selectbox("Saved Calibration Matches", [s.game_id for s in saved], key="calib_saved_choice")
-        st.caption("Apply only if camera mount and board positions have remained identical.")
-        if st.button("Apply Selected Saved Corners", use_container_width=True):
-            corners = next(s.corners for s in saved if s.game_id == chosen)
-            _apply_calibration(frame, corners.tolist())
-
-
-def _show_detection_check(board: np.ndarray, title: str) -> None:
-    from src.board.click_calibration import detect_on_calibrated_board
-
-    check = detect_on_calibrated_board(
-        board,
-        st.session_state.queen_color_reference,
-        st.session_state.striker_color_reference,
-        st.session_state.black_color_reference,
-        st.session_state.white_color_reference,
-    )
-    st.image(
-        check.annotated,
-        channels="BGR",
-        width=580,
-        caption=f"Detection on Calibrated Board ({title}, {board.shape[1]}x{board.shape[0]})",
-    )
-    c_s, c_w, c_b, c_q = st.columns(4)
-    c_s.markdown(f"**Striker:** {'found' if check.striker else 'not found'}")
-    c_w.markdown(f"**White coins:** {check.counts.get('coin_white', 0)}")
-    c_b.markdown(f"**Black coins:** {check.counts.get('coin_black', 0)}")
-    c_q.markdown(f"**Queen:** {'found' if check.counts.get('queen', 0) > 0 else 'not found'}")
-    for warning in check.warnings:
-        st.warning(warning)
-
-
-def _color_sampling_controls(board: np.ndarray) -> None:
-    try:
-        from PIL import Image
-        from streamlit_image_coordinates import streamlit_image_coordinates
-        from src.board.click_calibration import click_signature, click_to_frame_point
-    except ImportError:
-        return
-
-    with st.expander("🎨 Manual Coin & Striker Color Fine-Tuning (Optional)", expanded=bool(st.session_state.color_sample_target)):
-        st.subheader("Interactive Color Reference Sampling")
-        st.caption("Optional: Click coin center on calibrated surface to lock custom HSV thresholds.")
-        labels = (("queen", "Queen"), ("black", "Black Coin"), ("white", "White Coin"), ("striker", "Striker"))
-        columns = st.columns(4)
-        for col, (target_name, label) in zip(columns, labels):
-            if col.button(f"Sample {label}", key=f"choose_{target_name}_sample", use_container_width=True):
-                st.session_state.color_sample_target = target_name
-                st.session_state.color_sample_signature = None
-                st.session_state.color_sample_version += 1
-
-        target = st.session_state.color_sample_target
-        if target:
-            st.info(f"Now click the center of the {target} on the calibrated board below:")
-            rgb = cv2.cvtColor(board, cv2.COLOR_BGR2RGB)
-            click = streamlit_image_coordinates(
-                Image.fromarray(rgb),
-                width=500,
-                key=f"object_color_{target}_{st.session_state.color_sample_version}",
-            )
-            sig = click_signature(click)
-            if sig is not None and sig != st.session_state.color_sample_signature:
-                pt = click_to_frame_point(click, board.shape)
-                if pt is not None:
-                    ref = sample_color_reference(board, pt)
-                    state_key = f"{target}_color_reference"
-                    setattr(st.session_state, state_key, ref)
-                    st.session_state.color_sample_signature = sig
-                    st.session_state.color_sample_target = None
-                    if st.session_state.pipeline is not None:
-                        setattr(st.session_state.pipeline, state_key, ref)
-                    st.session_state.color_sample_version += 1
-                    st.rerun()
-
-
-def _fresh_frame_check(calibration) -> None:
-    manager = build_manager()
-    if manager is None:
-        return
-    with st.spinner("Capturing fresh camera frame for calibration verification..."):
-        fresh = manager.capture_once()
-    if fresh is None:
-        st.error(manager.last_error)
-        return
-    left, right = st.columns(2)
-    left.image(draw_corners_preview(fresh, calibration.corners), channels="BGR", width=420, caption="Fresh Frame with Saved Corners")
-    right.image(calibration.warp(fresh), channels="BGR", width=420, caption="Fresh Frame Calibrated Top-Down")
-    _show_detection_check(calibration.warp(fresh), "Fresh Camera Frame")
-
-
-def _calibration_diagnostics(frame: np.ndarray, calibration) -> None:
-    from src.board.click_calibration import calibration_report
-
-    board = calibration.warp(frame)
-    report = calibration_report(calibration.corners, frame, board)
-    st.subheader("Calibration check")
-    r_col1, r_col2, r_col3 = st.columns(3)
-    r_col1.image(frame, channels="BGR", width=280, caption=f"1. Raw capture ({report.frame_size[0]} x {report.frame_size[1]})")
-    r_col2.image(draw_corners_preview(frame, calibration.corners), channels="BGR", width=280, caption="2. Selected board quadrilateral")
-    r_col3.image(board, channels="BGR", width=280, caption=f"3. Calibrated board ({report.board_size[0]} x {report.board_size[1]})")
-
-    st.write(
-        f"**Calibration valid:** {'yes' if report.valid else 'NO'}  |  "
-        f"**Calibrated image:** {report.board_size[0]} x {report.board_size[1]} px  |  "
-        f"**Board in the camera frame:** about {report.side_px:.0f} px wide ({report.coverage * 100:.1f}% of the frame)  |  "
-        f"**Green background in the calibrated image:** {report.green_fraction * 100:.1f}%"
-    )
-    st.table([{"Corner": name, "x": round(x, 1), "y": round(y, 1)} for name, (x, y) in report.corners.items()])
-    for warning in report.warnings:
-        st.warning(warning)
-    if report.valid and not report.warnings:
-        st.success("The calibrated image looks like the board only. You can test the detection on it below.")
-
-    _color_sampling_controls(board)
-
-    t_col1, t_col2 = st.columns(2)
-    if t_col1.button("Test Detection on Calibrated Board", use_container_width=True):
-        _show_detection_check(board, "calibration frame")
-    if t_col2.button("Capture a Fresh Frame and Test (phone must not move)", use_container_width=True):
-        _fresh_frame_check(calibration)
-
-    st.button("Continue to Live Detection ➔", on_click=set_page, args=("Live Detection",), key="btn_calib_continue_live", type="primary", use_container_width=True)
-
-
-def page_calibration() -> None:
-    st.header("🔧 Board Calibration & Auto Setup")
-    st.caption("Automatic board detection with manual corner fallback for perspective transform.")
-
-    if not need_game():
-        st.button("🎮 Start a New Game ➔", on_click=set_page, args=("Start Game",), key="btn_calib_goto_start", type="primary")
-        return
-    frame = st.session_state.frame
-    if frame is None:
-        st.warning("No board frame in memory. Please capture or upload a board frame on 'Camera / Board' page first.")
-        st.button("📷 Go to Camera/Board ➔", on_click=set_page, args=("Camera/Board",), key="btn_calib_goto_cambd", type="primary")
-        return
-
-    # --- ONE-CLICK AUTO SETUP PANEL (Priority 7) ---
-    with st.expander("🚀 One-Click Automatic Setup", expanded=True):
-        st.markdown(
-            "Click **Auto Setup** to automatically detect the board, calibrate perspective, "
-            "and verify detection readiness in one step."
-        )
-        if st.button("⚡ Auto Detect Board & Calibrate", key="btn_auto_detect_calibrate", type="primary", use_container_width=True):
-            with st.spinner("Auto-detecting board corners..."):
-                result = detect_board(frame)
-                st.session_state.board_detect_debug = draw_board_detection_debug(frame, result)
-            if result.found:
-                st.session_state.calib_points = [[float(x), float(y)] for x, y in result.corners]
-                st.session_state.calib_last_click = None
-                st.session_state.calib_widget_version = st.session_state.get("calib_widget_version", 0) + 1
-                # Auto-apply immediately
-                _apply_calibration(frame, [[float(x), float(y)] for x, y in result.corners])
-            else:
-                st.error(
-                    f"⚠️ Auto-detect failed: {result.message}\n\n"
-                    "**Manual fix:** Scroll down and click the 4 board corners on the image below."
-                )
-                st.session_state.calib_message = result.message
-
-        # Readiness checklist
-        st.subheader("Setup Readiness")
-        rdy1, rdy2, rdy3, rdy4, rdy5 = st.columns(5)
-        cam_ok   = camera_ready(st.session_state)
-        frame_ok = frame is not None
-        cal_ok   = calibration_ready(st.session_state)
-
-        rdy1.metric("Camera",      "✅ Ready"    if cam_ok   else "⚠️ Check")
-        rdy2.metric("Frame",       "✅ Loaded"   if frame_ok else "⚠️ Missing")
-        rdy3.metric("Calibration", "✅ Valid"    if cal_ok   else "⚠️ Pending")
-
-        if cal_ok:
-            # Quick detection check on calibrated board
-            board = st.session_state.calibration.warp(frame)
-            from src.objects.striker_detection import detect_striker
-            from src.objects.coin_detection import detect_coins
-            striker_res = detect_striker(board)
-            coin_res    = detect_coins(board, exclude=[striker_res.best] if striker_res.best else [])
-            striker_ok  = striker_res.best is not None
-            coins_ok    = (coin_res.counts.get("coin_black", 0) + coin_res.counts.get("coin_white", 0)) >= 4
-            rdy4.metric("Coins",   "✅ Detected" if coins_ok   else "⚠️ Review")
-            rdy5.metric("Striker", "✅ Detected" if striker_ok else "⚠️ Not found")
-
-            if cal_ok and coins_ok:
-                st.success(
-                    "✅ **All systems ready!** Go to **Live Umpiring** to start the match.\n\n"
-                    f"Detected: {coin_res.counts.get('coin_black',0)} black coins, "
-                    f"{coin_res.counts.get('coin_white',0)} white coins, "
-                    f"{'queen' if coin_res.counts.get('queen',0) else 'no queen'}, "
-                    f"{'striker found' if striker_ok else 'striker not found'}."
-                )
-                st.button("📹 Start Umpiring ➔", on_click=set_page, args=("Live Detection",),
-                          key="btn_calib_start_umpiring", type="primary", use_container_width=True)
-        else:
-            rdy4.metric("Coins",   "⚠️ Pending")
-            rdy5.metric("Striker", "⚠️ Pending")
-
-    if st.session_state.get("board_detect_debug") is not None:
-        with st.expander("🔬 Board Detection Debug Visualization (Candidates, Corners & Bounding Box)", expanded=True):
-            st.image(
-                st.session_state.board_detect_debug,
-                channels="BGR",
-                use_column_width=True,
-                caption="OpenCV Board Detection Debug View: Cyan=Candidate Quads, Green=Selected Board Quad, Circles=Corners, Grey=Bounding Box",
-            )
-
-    st.divider()
-    st.subheader("Manual Four-Corner Selection (Fallback)")
-    st.caption("Click the 4 corners in order if auto-detection fails: TL ➔ TR ➔ BR ➔ BL.")
-
-    try:
-        from PIL import Image
-        from streamlit_image_coordinates import streamlit_image_coordinates
-        from src.board.click_calibration import (
-            CORNER_NAMES,
-            MAX_POINTS,
-            draw_click_points,
-            register_click,
-            validate_click_corners,
-        )
-    except ImportError:
-        st.error("Please install the click component first: pip install streamlit-image-coordinates")
-        return
-
-    for key, default in (
-        ("calib_points", []),
-        ("calib_last_click", None),
-        ("calib_message", ""),
-        ("calib_widget_version", 0),
-        ("calib_frame_id", None),
-    ):
-        st.session_state.setdefault(key, default)
-
-    frame_id = hash(frame[::48, ::48].tobytes())
-    if st.session_state.calib_frame_id != frame_id:
-        _reset_calibration_points()
-        st.session_state.calib_frame_id = frame_id
-
-    points = st.session_state.calib_points
-    st.write(
-        f"**Click order:** 1. TOP-LEFT ➔ 2. TOP-RIGHT ➔ 3. BOTTOM-RIGHT ➔ 4. BOTTOM-LEFT. "
-        f"Selected **{len(points)} of {MAX_POINTS}** corners."
-    )
-    if len(points) < MAX_POINTS:
-        st.caption(f"Next Target: **{CORNER_NAMES[len(points)]}** corner.")
-
-    overlay = cv2.cvtColor(draw_click_points(frame, points), cv2.COLOR_BGR2RGB)
-    click = streamlit_image_coordinates(
-        Image.fromarray(overlay),
-        width=CALIBRATION_DISPLAY_WIDTH,
-        key=f"calib_click_{st.session_state.calib_widget_version}",
-    )
-    result = register_click(points, st.session_state.calib_last_click, click, frame.shape)
-    st.session_state.calib_last_click = result.signature
-    if result.message:
-        st.session_state.calib_message = result.message
-    if result.added:
-        st.session_state.calib_points = result.points
-        st.rerun()
-
-    if st.session_state.calib_message:
-        (st.warning if result.level == "warning" else st.info)(st.session_state.calib_message)
-
-    btn_reset, btn_apply, btn_auto = st.columns(3)
-    btn_reset.button("Reset Points", on_click=_reset_calibration_points, key="btn_calib_reset_pts", use_container_width=True)
-    apply_clicked = btn_apply.button("Apply Calibration", type="primary", use_container_width=True)
-    with btn_auto:
-        _calibration_auto_detect(frame)
-
-    if apply_clicked:
-        try:
-            corners = validate_click_corners(points, frame.shape)
-        except ValueError as err:
-            st.error(f"Validation Error: {err}")
-        else:
-            _apply_calibration(frame, corners.tolist())
-
-    _calibration_saved_panel(frame)
-
-    calibration = st.session_state.calibration
-    if calibration is not None:
-        _calibration_diagnostics(frame, calibration)
 
 
 # ------------------------------------------------------------------ PAGE 5: LIVE DETECTION
@@ -1326,9 +781,18 @@ def _show_status(result) -> str:
     )
 
 
+def _is_resolved_shot_record(shot_rec: dict) -> bool:
+    """Return True only for confirmed/resolved shots (excludes UNKNOWN and NEEDS_REVIEW)."""
+    verdict_val = str(shot_rec.get("result", shot_rec.get("verdict", "")) or "").upper()
+    return verdict_val not in ("UNKNOWN", "NEEDS_REVIEW")
+
+
 def _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder, ledger_holder, result=None):
     if game is None:
         return
+    turn_holder.empty()
+    scoreboard_holder.empty()
+    ledger_holder.empty()
     last_res = result or st.session_state.get("last_result")
 
     # Priority: shot's locked baseline_side > current-frame striker detection
@@ -1349,13 +813,24 @@ def _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder,
         "unknown": "❓ Unknown — Striker not on a valid baseline",
     }.get(live_side, "❓ Unknown")
 
-    # Shot owner: derived from locked completed shot record, or from actively positioned striker
-    if last_res and last_res.shot is not None and last_res.shot.baseline_side != "unknown":
-        identified_owner = game.player1_name if last_res.shot.baseline_side == "player1" else game.player2_name
-    elif last_res and getattr(last_res, "striker", None) is not None and live_side in ("player1", "player2"):
-        identified_owner = game.player1_name if live_side == "player1" else game.player2_name
+    # Authoritative TurnManager single source of truth (Req 5)
+    tm = getattr(pipeline, "turn_manager", None)
+    if tm is None:
+        from src.turn_manager import TurnManager as _TM
+        tm = _TM.from_game(game)
+
+    active_turn = tm.current_turn
+    active_player_name = tm.player1_name if active_turn == "player1" else tm.player2_name
+
+    # Shot owner ALWAYS tracks TurnManager (locked shot owner during/on completion, else active turn).
+    # Never report "Waiting for placement..." while TurnManager has an active player.
+    if last_res and last_res.shot is not None and tm.turn_history:
+        identified_owner = tm.turn_history[-1].player_name
+    elif last_res and getattr(last_res, "locked_shot_owner", None) in ("player1", "player2"):
+        l_owner = last_res.locked_shot_owner
+        identified_owner = tm.player1_name if l_owner == "player1" else tm.player2_name
     else:
-        identified_owner = "Waiting for placement…"
+        identified_owner = active_player_name
 
     striker_pos_str = "Not detected"
     if last_res and last_res.striker:
@@ -1371,18 +846,20 @@ def _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder,
             getattr(last_res.striker, "confidence", 1.0),
         )
 
-    # Active turn: always read from game.current_turn (authoritative saved state)
-    active_turn = game.current_turn
-
     with turn_holder.container():
         st.subheader("Match Status & Active Turn")
         m_col1, m_col2, m_col3, m_col4 = st.columns(4)
         m_col1.metric("Detected Baseline", side_label.split("—")[0].strip() if "—" in side_label else side_label)
         m_col2.metric("Striker Position", striker_pos_str)
-        m_col3.metric("Identified Shot Owner", identified_owner)
-        m_col4.metric("Active Turn (Authoritative)", game.player1_name if active_turn == "player1" else game.player2_name)
-        if live_side == "unknown":
-            st.warning("⚠️ Striker baseline not detected. Place striker in baseline (bottom=P1, top=P2) before shooting.")
+        m_col3.metric("Shot Owner (TurnManager)", identified_owner)
+        m_col4.metric("Active Turn (Authoritative)", active_player_name)
+        if live_side in ("player1", "player2") and live_side != active_turn:
+            st.warning(
+                f"⚠️ Striker detected on {'Bottom (P1)' if live_side == 'player1' else 'Top (P2)'} baseline, "
+                f"but active turn is **{active_player_name} ({active_turn.upper()})** — shot will be flagged `NEEDS_REVIEW`."
+            )
+        elif live_side == "unknown":
+            st.info(f"Active turn: **{active_player_name}** — place striker on own baseline before shooting.")
 
         frame_idx_val = getattr(last_res, "frame_index", None)
         frame_idx_str = f"Frame #{frame_idx_val}" if frame_idx_val is not None else "N/A"
@@ -1407,51 +884,51 @@ def _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder,
                 st.info(f"Striker not detected on board. Board dimensions: 600 × 600 px. Baseline classification: UNKNOWN. ({frame_idx_str})")
 
     with scoreboard_holder.container():
-        q_stat = getattr(game, "queen_status", "on_board")
-        q_claimer = getattr(game, "queen_claimer", None)
+        q_stat = tm.queen_status
+        q_claimer = tm.queen_claimer
         q_label = (
-            f"Pending Cover ({game.player1_name if q_claimer == 'player1' else game.player2_name})"
+            f"Pending Cover ({tm.player1_name if q_claimer == 'player1' else tm.player2_name})"
             if q_stat == "pending_cover" and q_claimer
             else ("Covered (+3)" if q_stat == "covered" else "On Board")
         )
         st.caption(
             f"📏 **Custom Prototype Scoring:** Own Coin +1 | Opponent Coin 0 | Covered Queen +3 | Foul -1  ·  👑 Queen: **{q_label}**"
         )
-        p1_active = (game.current_turn == "player1")
+        p1_active = (tm.current_turn == "player1")
         card_p1, card_p2 = st.columns(2)
         with card_p1:
-            p1_color_name = getattr(game, "player1_color", "black").title()
+            p1_color_name = (tm.player1_color or "black").title()
             if p1_active:
-                st.success(f"🎯 **ACTIVE TURN — {game.player1_name}** ({p1_color_name}) | Side: Bottom")
+                st.success(f"🎯 **ACTIVE TURN — {tm.player1_name}** ({p1_color_name}) | Side: Bottom")
             else:
-                st.markdown(f"### 🔴 {game.player1_name} ({p1_color_name}) | Side: Bottom")
+                st.markdown(f"### 🔴 {tm.player1_name} ({p1_color_name}) | Side: Bottom")
             c1, c2, c3 = st.columns(3)
-            c1.metric("Score", game.score_player1)
-            p1_shots = sum(1 for s in game.shots if s.get("player") in ("player1", game.player1_name) or s.get("player_id") == game.player1_id)
-            c2.metric("Shots", p1_shots)
-            p1_fouls = sum(1 for f in game.fouls if f.get("player") in ("player1", game.player1_name) or f.get("player_id") == game.player1_id)
-            c3.metric("Fouls", p1_fouls)
+            c1.metric("Score", tm.score_player1)
+            c2.metric("Shots", tm.shots_player1)
+            c3.metric("Fouls", tm.fouls_player1)
 
         with card_p2:
-            p2_color_name = getattr(game, "player2_color", "white").title()
+            p2_color_name = (tm.player2_color or "white").title()
             if not p1_active:
-                st.success(f"🎯 **ACTIVE TURN — {game.player2_name}** ({p2_color_name}) | Side: Top")
+                st.success(f"🎯 **ACTIVE TURN — {tm.player2_name}** ({p2_color_name}) | Side: Top")
             else:
-                st.markdown(f"### ⚪ {game.player2_name} ({p2_color_name}) | Side: Top")
+                st.markdown(f"### ⚪ {tm.player2_name} ({p2_color_name}) | Side: Top")
             c1, c2, c3 = st.columns(3)
-            c1.metric("Score", game.score_player2)
-            p2_shots = sum(1 for s in game.shots if s.get("player") in ("player2", game.player2_name) or s.get("player_id") == game.player2_id)
-            c2.metric("Shots", p2_shots)
-            p2_fouls = sum(1 for f in game.fouls if f.get("player") in ("player2", game.player2_name) or f.get("player_id") == game.player2_id)
-            c3.metric("Fouls", p2_fouls)
+            c1.metric("Score", tm.score_player2)
+            c2.metric("Shots", tm.shots_player2)
+            c3.metric("Fouls", tm.fouls_player2)
 
     with ledger_holder.container():
         st.subheader("Latest Shot & Foul Analysis")
         board_ok = getattr(last_res, "board_valid", True) if last_res else True
         fsm_now = getattr(last_res, "state", "READY") if last_res else "READY"
-        live_shot_res = last_res if (last_res and (last_res.verdict is not None or last_res.shot is not None)) else (
-            getattr(pipeline, "last_completed_shot_result", None) or st.session_state.get("last_shot_result")
-        )
+        live_shot_res = None
+        if last_res and (last_res.verdict is not None or last_res.shot is not None):
+            live_shot_res = last_res
+        elif fsm_now not in ("STRIKER_MOVING", "OBJECTS_MOVING"):
+            live_shot_res = (
+                getattr(pipeline, "last_completed_shot_result", None) or st.session_state.get("last_shot_result")
+            )
         latest_saved_shot = game.shots[-1] if game.shots else None
 
         def _render_saved_shot_entry(s_rec: dict) -> None:
@@ -1680,32 +1157,27 @@ def _render_diagnostics_panel(result, game, pipeline, holder) -> None:
             rows.append(("7. Shot Detection (FSM)", badge(fsm_status), fsm_map.get(fsm, fsm),
                          f"Umpire state: {live_state}"))
 
-            # 8. Shot owner
+            # 8. Shot owner (unified from TurnManager)
+            tm_diag = getattr(pipeline, "turn_manager", None)
+            tm_turn = tm_diag.current_turn if tm_diag is not None else (game.current_turn if game else "player1")
+            tm_owner = (
+                tm_diag.current_player_name
+                if tm_diag is not None
+                else (game.player1_name if tm_turn == "player1" else game.player2_name if game else "Player 1")
+            )
             last_recorded_shot = game.shots[-1] if (game and game.shots) else None
-            if shot and shot.baseline_side in ("player1", "player2"):
-                owner_name = (game.player1_name if shot.baseline_side == "player1" else game.player2_name)
+            if shot is not None and tm_diag and tm_diag.turn_history:
+                owner_name = tm_diag.turn_history[-1].player_name
                 rows.append(("8. Shot Owner", badge("PASS"), owner_name,
-                              f"Locked from shot #{shot.shot_number} (baseline_side={shot.baseline_side})"))
+                              f"TurnManager shot #{shot.shot_number} (baseline_side={shot.baseline_side})"))
             elif fsm in ("STRIKER_MOVING", "OBJECTS_MOVING"):
-                locked_owner = getattr(result, "locked_shot_owner", None) or getattr(
-                    getattr(pipeline, "shot_detector", None), "_shot_baseline_side", baseline_side
-                )
-                if locked_owner in ("player1", "player2"):
-                    owner_name = (game.player1_name if locked_owner == "player1" else game.player2_name)
-                    rows.append(("8. Shot Owner", badge("PASS"), f"{owner_name} (shot in progress)",
-                                  f"Locked at start ({locked_owner})"))
-                else:
-                    active_name = game.player1_name if game.current_turn == "player1" else game.player2_name
-                    rows.append(("8. Shot Owner", badge("PASS"), f"{active_name} (shot in progress)",
-                                  f"Active turn locked: {game.current_turn}"))
-            elif striker and baseline_side in ("player1", "player2"):
-                owner_name = (game.player1_name if baseline_side == "player1" else game.player2_name)
-                rows.append(("8. Shot Owner", badge("WAITING"), f"{owner_name} (pre-shot placement)",
-                              "Will be locked when shot starts"))
+                locked_owner = getattr(result, "locked_shot_owner", None) or tm_turn
+                owner_name = (game.player1_name if locked_owner == "player1" else game.player2_name) if game else locked_owner
+                rows.append(("8. Shot Owner", badge("PASS"), f"{owner_name} (shot in progress)",
+                              f"TurnManager active owner: {locked_owner}"))
             else:
-                active_name = game.player1_name if game.current_turn == "player1" else game.player2_name
-                rows.append(("8. Shot Owner", badge("WAITING"), "Awaiting striker placement",
-                              f"Active turn: {active_name}"))
+                rows.append(("8. Shot Owner", badge("PASS"), f"{tm_owner} (TurnManager)",
+                              f"Active turn={tm_turn}; detected baseline={baseline_side}"))
 
             # 9. Shot completion
             if shot:
@@ -1776,14 +1248,15 @@ def _render_diagnostics_panel(result, game, pipeline, holder) -> None:
         # 12. Score update status
         if game:
             sc1, sc2 = game.score_player1, game.score_player2
-            shots_p1 = sum(1 for s in game.shots if s.get("player") in ("player1", game.player1_name))
-            shots_p2 = sum(1 for s in game.shots if s.get("player") in ("player2", game.player2_name))
+            resolved_shots = [s for s in game.shots if _is_resolved_shot_record(s)]
+            shots_p1 = sum(1 for s in resolved_shots if s.get("player") in ("player1", game.player1_name))
+            shots_p2 = sum(1 for s in resolved_shots if s.get("player") in ("player2", game.player2_name))
             fouls_p1 = sum(1 for f in game.fouls if f.get("player") in ("player1", game.player1_name))
             fouls_p2 = sum(1 for f in game.fouls if f.get("player") in ("player2", game.player2_name))
             rows.append(("12. Score / Stats", badge("PASS"),
                           f"P1 {game.player1_name}: {sc1}pts {shots_p1}sh {fouls_p1}foul | "
                           f"P2 {game.player2_name}: {sc2}pts {shots_p2}sh {fouls_p2}foul",
-                          f"Total shots: {len(game.shots)}  Fouls: {len(game.fouls)}"))
+                          f"Total shots: {len(resolved_shots)}  Fouls: {len(game.fouls)}"))
         else:
             rows.append(("12. Score / Stats", badge("FAIL"), "No active game", ""))
 
@@ -1851,36 +1324,137 @@ def _render_live_header(game, header_holder) -> None:
     )
 
 
-def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_holder, status_holder, turn_holder=None, scoreboard_holder=None, ledger_holder=None, diag_holder=None, header_holder=None) -> None:
+def _render_calibration_status_badge(holder: Any, state_str: str) -> None:
+    """Display crisp calibration state badge: Calibration OK / Refining / Re-calibrating / Lost."""
+    if holder is None:
+        return
+    if state_str == CALIBRATION_STATUS_REFINING:
+        holder.info("🔧 **Calibration Status:** `Refining` — smoothing settled board corners")
+    elif state_str == CALIBRATION_STATUS_RECALIBRATING:
+        holder.warning("⏳ **Calibration Status:** `Re-calibrating` — board shifted, re-locking (verdicts paused)")
+    elif state_str == CALIBRATION_STATUS_LOST:
+        holder.error("🚨 **Calibration Status:** `Lost` — board missing/occluded, umpiring paused")
+    else:
+        holder.success("✅ **Calibration Status:** `Calibration OK` (Board locked)")
+
+
+def _run_live(pipeline: "FairStrikePipeline | None", max_frames: int, image_holder, info_holder, status_holder, turn_holder=None, scoreboard_holder=None, ledger_holder=None, diag_holder=None, header_holder=None, calib_status_holder=None) -> None:
     import time
+    game = st.session_state.get("game")
+    if game is None:
+        st.session_state.live_active = False
+        return
+
     manager = build_manager()
     if manager is None:
         st.session_state.live_active = False
+        st.session_state.auto_calib_active = False
         return
+
+    _released = False
     try:
         if not manager.start():
             st.session_state.camera_status = "Connection Failed"
+            st.session_state.live_active = False
+            st.session_state.auto_calib_active = False
             status_holder.error(manager.last_error or "Failed to start camera device.")
             return
+
+        # ------------------------------------------------------------------
+        # Step 1: Automatic Board Calibration (runs whenever uncalibrated or Recalibrate pressed)
+        # ------------------------------------------------------------------
+        needs_calib = (
+            st.session_state.get("calibration") is None
+            or pipeline is None
+            or bool(st.session_state.get("auto_calib_active"))
+        )
+        if needs_calib:
+            cal_res = None
+            for attempt in range(1, AUTO_CALIB_MAX_ATTEMPTS + 1):
+                status_holder.info(
+                    f"🔎 Auto-calibrating carrom board (attempt {attempt}/{AUTO_CALIB_MAX_ATTEMPTS}) — "
+                    "sampling frames and checking stability..."
+                )
+                cal_res = auto_calibrate_from_camera(
+                    manager,
+                    AutoCalibrationConfig(preview_pause_sec=AUTO_CALIB_PREVIEW_PAUSE_SEC),
+                )
+                if cal_res.locked:
+                    break
+                st.session_state.auto_calib_error = cal_res.reason
+                st.session_state.auto_calib_debug_overlay = cal_res.debug_overlay
+                status_holder.warning(f"⚠️ Auto-calibration attempt {attempt} failed: {cal_res.reason}")
+                if cal_res.debug_overlay is not None:
+                    image_holder.image(
+                        cal_res.debug_overlay,
+                        channels="BGR",
+                        width=640,
+                        caption="Auto-Calibration Debug Overlay (Best Quad | Edge Mask | Wood Mask)",
+                    )
+
+            if cal_res is None or not cal_res.locked or cal_res.calibration is None:
+                st.session_state.live_active = False
+                st.session_state.auto_calib_active = False
+                st.session_state.calibration = None
+                st.session_state.pipeline = None
+                st.session_state.camera_status = "Calibration Failed"
+                reason = cal_res.reason if cal_res is not None else "Board not found."
+                status_holder.error(f"❌ Auto-calibration failed: {reason} Press ▶ Start to retry automatically.")
+                return
+
+            persist_locked_calibration(cal_res, game.game_id, config.GAMES_DIR)
+            st.session_state.calibration = cal_res.calibration
+            st.session_state.frame = cal_res.last_raw_frame
+            st.session_state.auto_calib_active = False
+            st.session_state.auto_calib_error = ""
+            st.session_state.auto_calib_debug_overlay = None
+            pipeline = _build_pipeline_for_game(game, cal_res.calibration)
+            st.session_state.pipeline = pipeline
+
+            if cal_res.warped_preview is not None:
+                image_holder.image(
+                    cal_res.warped_preview,
+                    channels="BGR",
+                    width=580,
+                    caption="Board locked — 600×600 top-down view",
+                )
+            lock_target = calib_status_holder if calib_status_holder is not None else status_holder
+            lock_target.success(
+                f"✅ Board locked (median of {cal_res.accepted_frames}/{cal_res.processed_frames} frames, "
+                f"spread {cal_res.corner_spread_px:.1f} px in {cal_res.elapsed_sec:.1f}s) — starting umpiring."
+            )
+            if AUTO_CALIB_PREVIEW_PAUSE_SEC > 0:
+                time.sleep(AUTO_CALIB_PREVIEW_PAUSE_SEC)
+
+        if pipeline is None:
+            st.session_state.live_active = False
+            status_holder.warning("Calibration missing — cannot start umpiring without a locked board.")
+            return
+
         st.session_state.camera_status = "Streaming"
-        status_holder.success(f"Live detection running on camera {manager.source} ({manager.backend_name}). Press 'Stop Camera' to pause.")
+        status_holder.success(
+            f"Live umpiring running on camera {manager.source} ({manager.backend_name}). Press 'Stop Camera' to pause."
+        )
         _render_live_header(pipeline.game, header_holder)
 
         if turn_holder and scoreboard_holder and ledger_holder:
-            _render_live_scoreboard_view(pipeline.game, pipeline, turn_holder, scoreboard_holder, ledger_holder, st.session_state.get("last_result"))
+            _render_live_scoreboard_view(
+                pipeline.game, pipeline, turn_holder, scoreboard_holder, ledger_holder, st.session_state.get("last_result")
+            )
 
-        _released = False
+        _render_calibration_status_badge(
+            calib_status_holder, getattr(pipeline, "calibration_status", CALIBRATION_STATUS_OK)
+        )
         _prev_fsm_state = None
         for iter_idx in range(max_frames):
             t_iter_start = time.perf_counter()
-            # --- Fast shot capture: drain up to 12 pending ring-buffer frames chronologically ---
-            # so that fast shots are never lost between Streamlit UI redraws.
             if hasattr(manager, "read_pending_frames"):
                 frames_batch = manager.read_pending_frames(max_batch=16)
                 if not frames_batch:
                     st_stat = getattr(manager, "last_frame_status", "READ_FAILED")
                     st_code = getattr(st_stat, "value", str(st_stat))
                     st.session_state.camera_status = f"Camera {st_code}"
+                    st.session_state.live_active = False
                     status_holder.error(f"{st_code}: {manager.last_error or 'Empty frame received from camera stream.'}")
                     break
             else:
@@ -1889,6 +1463,7 @@ def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_
                     st_stat = getattr(manager, "last_frame_status", "READ_FAILED")
                     st_code = getattr(st_stat, "value", str(st_stat))
                     st.session_state.camera_status = f"Camera {st_code}"
+                    st.session_state.live_active = False
                     status_holder.error(f"{st_code}: {manager.last_error or 'Empty frame received from camera stream.'}")
                     break
                 frames_batch = [single]
@@ -1903,8 +1478,9 @@ def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_
                 st.session_state.latest_frame_idx = getattr(st.session_state, "latest_frame_idx", 0) + 1
                 st.session_state.latest_frame_time = time.strftime("%H:%M:%S")
                 result = pipeline.process_frame(frame)
-                # Always persist latest frame result so diagnostics and scoreboard never show stale data
                 st.session_state.last_result = result
+                if pipeline.calibration is not None:
+                    st.session_state.calibration = pipeline.calibration
 
                 if result.shot is not None:
                     st.session_state.last_shot_result = result
@@ -1917,17 +1493,22 @@ def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_
                     )
                     result_label = result.verdict.result if result.verdict else "Complete"
                     st.toast(f"🎯 Shot #{result.shot.shot_number} by {owner_name}: {result_label}")
-                    # Immediate UI sync on shot completion before remaining frames finish
                     _render_live_header(pipeline.game, header_holder)
                     if turn_holder and scoreboard_holder and ledger_holder:
                         _render_live_scoreboard_view(pipeline.game, pipeline, turn_holder, scoreboard_holder, ledger_holder, result)
+                elif getattr(result, "state", "READY") in ("STRIKER_MOVING", "OBJECTS_MOVING"):
+                    st.session_state.last_shot_result = None
+                    if hasattr(pipeline, "last_completed_shot_result"):
+                        pipeline.last_completed_shot_result = None
 
             elapsed = max(1e-3, time.perf_counter() - t_iter_start)
             st.session_state.measured_fps = round(len(frames_batch) / elapsed, 1)
 
-            # Update primary visuals every iteration
             image_holder.image(result.annotated, channels="BGR", width=580)
             info_holder.markdown(_show_status(result))
+            _render_calibration_status_badge(
+                calib_status_holder, getattr(result, "calibration_state", CALIBRATION_STATUS_OK)
+            )
             _render_live_header(pipeline.game, header_holder)
 
             cur_fsm_state = getattr(result, "state", "READY")
@@ -1940,18 +1521,16 @@ def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_
             if diag_holder is not None and (shot_completed_in_batch or state_changed or iter_idx % 5 == 0):
                 _render_diagnostics_panel(result, pipeline.game, pipeline, diag_holder)
 
-            # Adaptive pacing: never add artificial delay if processing already filled the frame budget
             if elapsed < 0.025 and len(frames_batch) == 1:
                 time.sleep(0.015)
         else:
             if st.session_state.get("live_active", False):
-                # Continuous live streaming: safely recycle camera and continue
                 manager.release()
                 _released = True
                 st.rerun()
             else:
                 st.session_state.camera_status = "Paused (idle)"
-                status_holder.info("Live streaming paused. Click '▶ Start Live' to continue streaming.")
+                status_holder.info("Live streaming paused. Click '▶ Start' to continue umpiring.")
     finally:
         if not _released:
             manager.release()
@@ -1960,29 +1539,9 @@ def _run_live(pipeline: FairStrikePipeline, max_frames: int, image_holder, info_
 def page_live_detection() -> None:
     st.header("📹 Live Umpiring & Automated Foul Detection")
 
-    if not need_pipeline():
-        _, reason, redir_page, redir_label = check_page_access("Live Detection", st.session_state)
-        if reason:
-            st.warning(reason)
-        st.info(
-            "**Setup required before umpiring:**\n"
-            "1. Start a match on the **Start Game** page.\n"
-            "2. Capture or upload a board image on the **Camera/Board** page.\n"
-            "3. Calibrate the 4 corners on the **Calibration** page.\n"
-            "4. Return here and press ▶ Start Live."
-        )
-        col_a, col_b, col_c = st.columns(3)
-        col_a.button("🎮 Start Match", on_click=set_page, args=("Start Game",),
-                     key="btn_live_start_match", type="primary" if redir_page == "Start Game" else "secondary", use_container_width=True)
-        col_b.button("📷 Camera / Board", on_click=set_page, args=("Camera/Board",),
-                     key="btn_live_camera_board", type="primary" if redir_page == "Camera/Board" else "secondary", use_container_width=True)
-        col_c.button("🔧 Calibrate Board", on_click=set_page, args=("Calibration",),
-                     key="btn_live_calibrate_board", type="primary" if redir_page == "Calibration" else "secondary", use_container_width=True)
-        return
-
-    game = st.session_state.game
+    game = st.session_state.get("game")
     if game is None:
-        st.info("No active match. Please start a match on the Start Game page.")
+        st.warning("No active match session. Please start a match on the Start Game page first.")
         st.button("🎮 Start Match", on_click=set_page, args=("Start Game",), key="btn_live_goto_start", type="primary")
         return
 
@@ -1993,8 +1552,13 @@ def page_live_detection() -> None:
         c_res2.button("🎮 Start New Match", on_click=set_page, args=("Start Game",), key="btn_live_start_new_concluded", use_container_width=True)
         return
 
-    pipeline = st.session_state.pipeline
-    pipeline.manual_striker = _manual_striker_inputs()
+    # Auto-bind pipeline only if verified calibration & frame already exist
+    pipeline = st.session_state.get("pipeline")
+    if pipeline is None and st.session_state.get("calibration") is not None and camera_ready(st.session_state):
+        pipeline = _build_pipeline_for_game(game, st.session_state.calibration)
+        st.session_state.pipeline = pipeline
+    if pipeline is not None:
+        pipeline.manual_striker = _manual_striker_inputs()
 
     # =========================================================================
     # 1. TOP: Match ID, Status & Quick Overview
@@ -2021,7 +1585,10 @@ def page_live_detection() -> None:
             with idx_c2:
                 if st.button("Scan Connected Cameras", key="btn_live_scan_iriun", use_container_width=True):
                     with st.spinner("Scanning camera devices..."):
-                        st.session_state.scan_results = scan_cameras()
+                        entries = st.session_state.scan_results = scan_cameras()
+                        working = [e.index for e in entries if e.frame_ok]
+                        if working:
+                            st.session_state.camera_select_index = working[0]
 
         elif phone_app == "IP Webcam (Wi-Fi URL)":
             st.session_state.camera_kind = SOURCE_KIND_URL
@@ -2056,7 +1623,10 @@ def page_live_detection() -> None:
                 with idx_c2:
                     if st.button("Scan Connected Cameras", key="btn_live_scan_droidcam", use_container_width=True):
                         with st.spinner("Scanning camera devices..."):
-                            st.session_state.scan_results = scan_cameras()
+                            entries = st.session_state.scan_results = scan_cameras()
+                            working = [e.index for e in entries if e.frame_ok]
+                            if working:
+                                st.session_state.camera_select_index = working[0]
 
         else:
             st.session_state.camera_kind = SOURCE_KIND_INDEX
@@ -2066,10 +1636,14 @@ def page_live_detection() -> None:
             with idx_c2:
                 if st.button("Scan Connected Cameras", key="btn_live_scan_other", use_container_width=True):
                     with st.spinner("Scanning camera devices..."):
-                        st.session_state.scan_results = scan_cameras()
+                        entries = st.session_state.scan_results = scan_cameras()
+                        working = [e.index for e in entries if e.frame_ok]
+                        if working:
+                            st.session_state.camera_select_index = working[0]
 
         if st.session_state.scan_results:
             scan = st.session_state.scan_results
+            st.dataframe(_scan_table(scan), use_container_width=True)
             st.selectbox(
                 "Detected Camera Devices",
                 [e.index for e in scan],
@@ -2078,6 +1652,11 @@ def page_live_detection() -> None:
             )
 
         src = selected_source()
+        if src is not None:
+            if st.session_state.get("workflow_camera_source") is None:
+                st.session_state["workflow_camera_source"] = str(src)
+            elif st.session_state["workflow_camera_source"] != str(src):
+                transition_camera_changed(st.session_state, src)
         t_col, info_col = st.columns([1, 2])
         with t_col:
             if st.button("🔌 Test Video Stream", use_container_width=True):
@@ -2086,34 +1665,69 @@ def page_live_detection() -> None:
             st.write(f"**Selected Source:** `{src if src is not None else 'Not selected'}` | **Status:** {st.session_state.camera_status}")
 
     # =========================================================================
-    # 2. MIDDLE: Camera Stream & Primary Control Bar
+    # 2. MIDDLE: Camera Stream, Automatic Calibration & Primary Control Bar
     # =========================================================================
     st.subheader("Carrom Board Live Feed")
     image_holder = st.empty()
 
     if not st.session_state.live_active:
-        display_frame = st.session_state.latest_frame if st.session_state.latest_frame is not None else st.session_state.frame
-        if display_frame is not None:
-            image_holder.image(display_frame, channels="BGR", width=580, caption="Current Working Board View")
+        dbg_overlay = st.session_state.get("auto_calib_debug_overlay")
+        if dbg_overlay is not None and st.session_state.get("calibration") is None:
+            image_holder.image(
+                dbg_overlay,
+                channels="BGR",
+                width=640,
+                caption="Auto-Calibration Debug Overlay (Best Quad | Edge Mask | Wood Mask)",
+            )
         else:
-            image_holder.info("Camera is idle. Click '▶ Start Live' below to begin live detection.")
+            display_frame = st.session_state.latest_frame if st.session_state.latest_frame is not None else st.session_state.frame
+            if display_frame is not None:
+                image_holder.image(display_frame, channels="BGR", width=580, caption="Current Working Board View")
+            else:
+                image_holder.info("Camera is idle. Click '▶ Start' below — FairStrike will auto-calibrate and start umpiring.")
+
+    if st.session_state.get("calibration") is None and not st.session_state.live_active:
+        err = st.session_state.get("auto_calib_error")
+        if err:
+            st.warning(f"Last auto-calibration did not lock: {err}")
+        else:
+            st.info("Automatic Calibration Mode: Press **▶ Start** to detect and lock the 600×600 board view automatically.")
 
     c_b1, c_b2, c_b3, c_b4, c_b5 = st.columns(5)
     c_b1.button(
-        "▶ Start Live",
+        "▶ Start",
         on_click=lambda: transition_start_live(st.session_state),
         type="primary",
         use_container_width=True,
         key="btn_live_start_stream",
     )
     c_b2.button("⏹ Stop Camera", on_click=stop_camera_activity, use_container_width=True, key="btn_live_stop_stream")
-    single_clicked = c_b3.button("🔍 Analyze Frame", use_container_width=True, key="btn_live_analyze_frame")
+    c_b3.button(
+        "🔄 Recalibrate",
+        on_click=lambda: transition_recalibrate(st.session_state),
+        use_container_width=True,
+        key="btn_live_recalibrate",
+    )
     if c_b4.button("🔄 Reset FSM", use_container_width=True, key="btn_live_reset_fsm"):
-        pipeline.tracker.reset()
-        pipeline.shot_detector.reset()
-        st.info("Tracker state and Shot detector FSM have been reset.")
+        st.session_state.last_shot_result = None
+        st.session_state.last_result = None
+        if pipeline is not None:
+            pipeline.tracker.reset()
+            pipeline.shot_detector.reset()
+            if hasattr(pipeline, "last_completed_shot_result"):
+                pipeline.last_completed_shot_result = None
+            st.info("Tracker state and Shot detector FSM have been reset.")
+        else:
+            st.info("Calibrate first before resetting FSM.")
     if c_b5.button("🛑 End Match", use_container_width=True, key="btn_live_end_match"):
         st.session_state.confirm_live_end = True
+
+    single_clicked = st.button(
+        "🔍 Analyze Frame",
+        use_container_width=False,
+        key="btn_live_analyze_frame",
+        disabled=(pipeline is None),
+    )
 
     if st.session_state.get("confirm_live_end"):
         st.warning(f"⚠️ Are you sure you want to conclude Match `{game.game_id}`? Final scores ({game.score_player1} - {game.score_player2}) will be sealed.")
@@ -2130,6 +1744,11 @@ def page_live_detection() -> None:
     max_frames = st.slider("Continuous frames budget", 50, 2400, 1500, key="slider_live_budget")
 
     info_holder = st.empty()
+    calib_status_holder = st.empty()
+    if not st.session_state.live_active and pipeline is not None:
+        _render_calibration_status_badge(
+            calib_status_holder, getattr(pipeline, "calibration_status", CALIBRATION_STATUS_OK)
+        )
     status_holder = st.empty()
 
     turn_holder = st.empty()
@@ -2140,12 +1759,10 @@ def page_live_detection() -> None:
     with st.expander("🔬 Live Detection Pipeline Diagnostics", expanded=False):
         diag_holder = st.empty()
 
-    # ALWAYS initialize target_frame so the elif below never raises UnboundLocalError
-    # regardless of whether the "Analyze Frame" button was clicked this Streamlit run.
     target_frame: object = None
     source_desc: str = ""
 
-    if single_clicked:
+    if single_clicked and pipeline is not None:
         fresh = None
         mgr = build_manager()
         if mgr is not None:
@@ -2177,6 +1794,10 @@ def page_live_detection() -> None:
             st.session_state.last_result = result
             if result.shot is not None:
                 st.session_state.last_shot_result = result
+            elif getattr(result, "state", "READY") in ("STRIKER_MOVING", "OBJECTS_MOVING"):
+                st.session_state.last_shot_result = None
+                if hasattr(pipeline, "last_completed_shot_result"):
+                    pipeline.last_completed_shot_result = None
             image_holder.image(
                 result.annotated,
                 channels="BGR",
@@ -2189,22 +1810,24 @@ def page_live_detection() -> None:
             _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder, ledger_holder, result)
             _render_diagnostics_panel(result, game, pipeline, diag_holder)
         else:
-            status_holder.warning("No frame available to analyze. Please connect camera or upload a frame on the Camera / Board page.")
+            status_holder.warning("No frame available to analyze. Press ▶ Start to auto-calibrate and read camera frames.")
 
     if st.session_state.live_active:
-        _run_live(pipeline, max_frames, image_holder, info_holder, status_holder, turn_holder, scoreboard_holder, ledger_holder, diag_holder, header_holder=header_holder)
+        _run_live(pipeline, max_frames, image_holder, info_holder, status_holder, turn_holder, scoreboard_holder, ledger_holder, diag_holder, header_holder=header_holder, calib_status_holder=calib_status_holder)
     elif target_frame is None:
-        # Render static view when not streaming and no manual frame was analyzed this turn
         _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder, ledger_holder, st.session_state.get("last_result"))
         _render_diagnostics_panel(st.session_state.get("last_result"), game, pipeline, diag_holder)
 
+    if pipeline is None:
+        return
+
     # =========================================================================
-    # 3. REFEREE CONFIRMATION (MANUAL FALLBACK) & UMPIRE CONTROLS
+    # 3. REFEREE CONFIRMATION (MANUAL FALLBACK) & TURN HANDOFF
     # =========================================================================
     st.divider()
     st.subheader("Referee Confirmation (Manual Fallback)")
     st.caption(
-        "Use when visual evidence is UNKNOWN / inconclusive. Every action here is recorded explicitly as MANUAL."
+        "All score and turn updates go through TurnManager + the shot ledger. Actions here are recorded as MANUAL."
     )
     ref_c1, ref_c2, ref_c3 = st.columns(3)
     if ref_c1.button("✅ Legal Miss (No Pocket) [MANUAL]", key="btn_ref_valid", use_container_width=True):
@@ -2229,38 +1852,13 @@ def page_live_detection() -> None:
             st.toast(ref_msg)
             st.rerun()
 
-    st.subheader("Manual Umpire Adjustments")
-    m_adj1, m_adj2, m_adj3, m_adj4 = st.columns(4)
-    if m_adj1.button(f"+1 Pt ({game.player1_name[:10]})", key="btn_adj_p1_plus", use_container_width=True):
-        game.add_score("player1", 1)
-        if hasattr(pipeline, "turn_manager"):
-            pipeline.turn_manager.add_score("player1", 1)
-        save_game(game)
-        st.rerun()
-    if m_adj2.button(f"-1 Pt ({game.player1_name[:10]})", key="btn_adj_p1_minus", use_container_width=True):
-        game.add_score("player1", -1)
-        if hasattr(pipeline, "turn_manager"):
-            pipeline.turn_manager.add_score("player1", -1)
-        save_game(game)
-        st.rerun()
-    if m_adj3.button(f"+1 Pt ({game.player2_name[:10]})", key="btn_adj_p2_plus", use_container_width=True):
-        game.add_score("player2", 1)
-        if hasattr(pipeline, "turn_manager"):
-            pipeline.turn_manager.add_score("player2", 1)
-        save_game(game)
-        st.rerun()
-    if m_adj4.button(f"-1 Pt ({game.player2_name[:10]})", key="btn_adj_p2_minus", use_container_width=True):
-        game.add_score("player2", -1)
-        if hasattr(pipeline, "turn_manager"):
-            pipeline.turn_manager.add_score("player2", -1)
-        save_game(game)
-        st.rerun()
-
-    # Quick Umpire Manual Turn Switch
+    # Quick Umpire Manual Turn Switch (TurnManager-authoritative, synced to GameRecord)
     if st.button("🔄 Manually Handoff Turn to Opponent", key="btn_live_manual_switch_turn", use_container_width=True):
-        game.switch_turn()
         if hasattr(pipeline, "turn_manager"):
             pipeline.turn_manager.switch_turn()
+            game.current_turn = pipeline.turn_manager.current_turn
+        else:
+            game.switch_turn()
         save_game(game)
         st.rerun()
 
@@ -2908,12 +2506,13 @@ def page_scoreboard_turn() -> None:
         except Exception:
             duration_str = "Active"
 
-    p1_shots = sum(1 for s in game.shots if s.get("player") in ("player1", game.player1_name) or s.get("player_id") == game.player1_id)
-    p2_shots = sum(1 for s in game.shots if s.get("player") in ("player2", game.player2_name) or s.get("player_id") == game.player2_id)
+    resolved_shots = [s for s in game.shots if _is_resolved_shot_record(s)]
+    p1_shots = sum(1 for s in resolved_shots if s.get("player") in ("player1", game.player1_name) or s.get("player_id") == game.player1_id)
+    p2_shots = sum(1 for s in resolved_shots if s.get("player") in ("player2", game.player2_name) or s.get("player_id") == game.player2_id)
     p1_fouls = sum(1 for f in game.fouls if f.get("player") in ("player1", game.player1_name) or f.get("player_id") == game.player1_id)
     p2_fouls = sum(1 for f in game.fouls if f.get("player") in ("player2", game.player2_name) or f.get("player_id") == game.player2_id)
-    p1_pockets = sum(len(s.get("pocketed_coins", [])) for s in game.shots if s.get("player") in ("player1", game.player1_name) or s.get("player_id") == game.player1_id)
-    p2_pockets = sum(len(s.get("pocketed_coins", [])) for s in game.shots if s.get("player") in ("player2", game.player2_name) or s.get("player_id") == game.player2_id)
+    p1_pockets = sum(len(s.get("pocketed_coins", [])) for s in resolved_shots if s.get("player") in ("player1", game.player1_name) or s.get("player_id") == game.player1_id)
+    p2_pockets = sum(len(s.get("pocketed_coins", [])) for s in resolved_shots if s.get("player") in ("player2", game.player2_name) or s.get("player_id") == game.player2_id)
 
     p1_active = (game.current_turn == "player1")
     p2_active = (game.current_turn == "player2")
@@ -3101,9 +2700,10 @@ def page_match_results() -> None:
     res_c1, res_c2, res_c3, res_c4 = st.columns(4)
     res_c1.metric(f"🔴 {game.player1_name}", p1_s)
     res_c2.metric(f"⚪ {game.player2_name}", p2_s)
-    p1_shots = sum(1 for s in game.shots if s.get("player") in ("player1", game.player1_name) or s.get("player_id") == game.player1_id)
-    p2_shots = sum(1 for s in game.shots if s.get("player") in ("player2", game.player2_name) or s.get("player_id") == game.player2_id)
-    res_c3.metric("Total Shots", len(game.shots))
+    resolved_res_shots = [s for s in game.shots if _is_resolved_shot_record(s)]
+    p1_shots = sum(1 for s in resolved_res_shots if s.get("player") in ("player1", game.player1_name) or s.get("player_id") == game.player1_id)
+    p2_shots = sum(1 for s in resolved_res_shots if s.get("player") in ("player2", game.player2_name) or s.get("player_id") == game.player2_id)
+    res_c3.metric("Total Shots", len(resolved_res_shots))
     res_c4.metric("Total Fouls", len(game.fouls))
 
     # --- Per-player breakdown ---
@@ -3190,8 +2790,9 @@ def page_match_results() -> None:
             p2_won = (projected_winner_id == game.player2_id and bool(projected_winner_id))
             p1_fouls_final = sum(1 for f in game.fouls if f.get("player") in ("player1", game.player1_name) or f.get("player_id") == game.player1_id)
             p2_fouls_final = sum(1 for f in game.fouls if f.get("player") in ("player2", game.player2_name) or f.get("player_id") == game.player2_id)
-            p1_shots_final = sum(1 for s in game.shots if s.get("player") in ("player1", game.player1_name) or s.get("player_id") == game.player1_id)
-            p2_shots_final = sum(1 for s in game.shots if s.get("player") in ("player2", game.player2_name) or s.get("player_id") == game.player2_id)
+            resolved_final_shots = [s for s in game.shots if _is_resolved_shot_record(s)]
+            p1_shots_final = sum(1 for s in resolved_final_shots if s.get("player") in ("player1", game.player1_name) or s.get("player_id") == game.player1_id)
+            p2_shots_final = sum(1 for s in resolved_final_shots if s.get("player") in ("player2", game.player2_name) or s.get("player_id") == game.player2_id)
 
             record_match_result(game.player1_id, game.game_id, won=p1_won,
                                 shots=p1_shots_final, fouls=p1_fouls_final, points=p1_s)
@@ -3295,8 +2896,6 @@ PAGE_FUNCTIONS = {
     "Player Profile": page_player_profile,
     "Player Management": page_player_management,
     "Start Game": page_start_game,
-    "Camera/Board": page_camera_board,
-    "Calibration": page_calibration,
     "Live Detection": page_live_detection,
     "Scoreboard & Turn": page_scoreboard_turn,
     "Shot Result": page_shot_result,
@@ -3320,7 +2919,7 @@ def main() -> None:
     )
     init_state()
     selected_page = render_sidebar()
-    if selected_page not in ("Camera/Board", "Live Detection"):
+    if selected_page != "Live Detection":
         stop_camera_activity()
     handler = PAGE_FUNCTIONS.get(selected_page, page_home)
     handler()

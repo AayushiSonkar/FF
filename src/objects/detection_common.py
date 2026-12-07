@@ -71,12 +71,17 @@ def edge_support(edges: np.ndarray, center: Point, radius: float, samples: int =
 
 
 def find_circle_candidates(
-    board_bgr: np.ndarray, min_radius: int, max_radius: int, param2: int = 16
+    board_bgr: np.ndarray,
+    min_radius: int,
+    max_radius: int,
+    param2: int = 16,
+    canny_low: int = 50,
+    canny_high: int = 130,
 ) -> List[CircleCandidate]:
     """Candidates from HoughCircles, each with an edge-support score (used for filtering)."""
     gray = cv2.cvtColor(board_bgr, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (5, 5), 1.5)
-    edges = cv2.Canny(blurred, 50, 130)
+    edges = cv2.Canny(blurred, int(canny_low), int(canny_high))
     edges = cv2.dilate(edges, np.ones((3, 3), np.uint8))
 
     # minDist: circles whose centres are closer than this are merged to one candidate.
@@ -201,6 +206,44 @@ def is_inside_board(center: Point, radius: float, board_size: int, margin: float
 
 def is_near_any(center: Point, points: Sequence[Point], limit: float) -> bool:
     return any(distance(center, p) <= limit for p in points)
+
+
+def is_wooden_board_surface(board_bgr: np.ndarray) -> bool:
+    """Return True when the central playing area has warm wood hue (not a green-felt board)."""
+    if board_bgr is None or board_bgr.size == 0:
+        return True
+    h, w = board_bgr.shape[:2]
+    patch = board_bgr[int(h * 0.3): int(h * 0.7), int(w * 0.3): int(w * 0.7)]
+    if patch.size == 0:
+        return True
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    return float(np.median(hsv[:, :, 0])) < 32.0
+
+
+def is_green_surround_artifact(
+    center: Point,
+    size: int,
+    pockets: Sequence[Point],
+    pocket_rad: float,
+    stats: ColorStats,
+    ring: ColorStats,
+    is_wood_board: bool,
+) -> bool:
+    """Reject corner pocket holes / green table surround circles on wooden boards."""
+    if not is_wood_board:
+        return False
+    near_corner = is_near_any(center, pockets, pocket_rad * 3.8)
+    green_ring = 35.0 <= ring.hue <= 90.0 and ring.saturation >= 75.0
+    if near_corner and (
+        green_ring
+        or (35.0 <= stats.hue <= 90.0 and stats.saturation >= 70.0 and stats.value < 105.0)
+    ):
+        return True
+    cx, cy = center
+    edge_dist = min(cx, cy, size - cx, size - cy)
+    if edge_dist < size * 0.16 and 35.0 <= ring.hue <= 90.0 and ring.saturation >= 95.0:
+        return True
+    return False
 
 
 def radius_score(radius: float, expected: float) -> float:

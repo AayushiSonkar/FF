@@ -16,14 +16,23 @@ from src.board.board_calibration import (
     get_striker_baseline_side,
 )
 from src.board.board_validator import validate_board_view
+from src.board.auto_calibration import (
+    CALIBRATION_STATUS_LOST,
+    CALIBRATION_STATUS_OK,
+    CALIBRATION_STATUS_RECALIBRATING,
+    CALIBRATION_STATUS_REFINING,
+    ContinuousCalibrationManager,
+)
 from src.evidence.evidence_manager import draw_detections, save_evidence
 from src.firebase.firestore_manager import FirestoreManager
+from src.frame_debug_log import FrameDebugLogger, collect_pocket_candidates
 from src.game_manager import GameRecord, save_game, utc_now_iso
 from src.objects.coin_detection import detect_coins
 from src.objects.detection_common import Detection, Point
 from src.objects.striker_detection import detect_striker, striker_from_manual
 from src.rules.rule_engine import RuleContext, RuleEngine, Verdict
 from src.shot.shot_detector import ShotDetector, ShotInfo, ShotState
+from src.shot_trace import ShotTraceCollector
 from src.tracking.object_tracker import ObjectTracker, Track
 from src.turn_manager import TurnManager
 
@@ -63,6 +72,7 @@ class FrameResult:
     processing_ms: float = 0.0
     locked_shot_owner: Optional[str] = None
     ui_state: str = "NO_SHOT"  # NO_SHOT, IN_PROGRESS, VALID, FOUL, UNKNOWN
+    calibration_state: str = CALIBRATION_STATUS_OK
 
     @property
     def striker_detected(self) -> bool:
@@ -108,6 +118,8 @@ class FairStrikePipeline:
         black_color_reference: Optional[tuple] = None,
         white_color_reference: Optional[tuple] = None,
         turn_manager: Optional[TurnManager] = None,
+        debug_log_path: Optional[Path] = None,
+        enable_continuous_calibration: bool = True,
     ) -> None:
         self.calibration = calibration
         self.game = game
@@ -143,6 +155,22 @@ class FairStrikePipeline:
         self._shot_eval_latencies_ms: List[float] = []
         self._last_process_ms: float = 0.0
         self.last_completed_shot_result: Optional[FrameResult] = None
+        self.tracer = ShotTraceCollector(self.games_dir, self.game.game_id)
+        self.last_trace_path: Optional[Path] = None
+        self.debug_log_path: Path = (
+            Path(debug_log_path)
+            if debug_log_path is not None
+            else Path(self.games_dir) / self.game.game_id / "frame_debug.jsonl"
+        )
+        self.debug_logger = FrameDebugLogger(self.debug_log_path)
+        self.calibration_status: str = (
+            CALIBRATION_STATUS_OK if self.calibration is not None else "BOARD_NOT_CALIBRATED"
+        )
+        self.continuous_calib: Optional[ContinuousCalibrationManager] = (
+            ContinuousCalibrationManager(self.calibration)
+            if (self.calibration is not None and enable_continuous_calibration)
+            else None
+        )
 
         if turn_manager is not None:
             self.turn_manager = turn_manager
@@ -194,7 +222,25 @@ class FairStrikePipeline:
             )
         if self.calibration is None:
             self.frame_index += 1
+            self.calibration_status = "BOARD_NOT_CALIBRATED"
             dummy = np.zeros((600, 600, 3), dtype=np.uint8)
+            self.debug_logger.write_frame(
+                frame_number=self.frame_index,
+                board_valid=False,
+                fsm_state=self.shot_detector.state.value,
+                striker=None,
+                coins=[],
+                tracks=[],
+                pocket_candidates=[],
+                verdict=None,
+                score_p1=self.game.score_player1,
+                score_p2=self.game.score_player2,
+                active_turn=self.turn_manager.current_turn,
+                shot_owner=None,
+                shot_number=None,
+                ui_state="UNKNOWN" if self.game.shots else "NO_SHOT",
+                calibration_state="BOARD_NOT_CALIBRATED",
+            )
             return FrameResult(
                 self.frame_index, dummy, dummy, None, [], [],
                 self.shot_detector.state.value, None, None, None,
@@ -203,10 +249,73 @@ class FairStrikePipeline:
                 board_validation_message="Calibration missing.",
                 live_state=LiveUmpireState.BOARD_NOT_CALIBRATED,
                 live_message="Baseline unavailable – calibration required.",
+                calibration_state="BOARD_NOT_CALIBRATED",
             )
-        return self.process_board_view(self.calibration.warp(frame))
 
-    def process_board_view(self, board: np.ndarray) -> FrameResult:
+        cc_status = CALIBRATION_STATUS_OK
+        if self.continuous_calib is not None:
+            prev_max_speed = max(
+                (float(getattr(t, "speed", 0.0)) for t in self.tracker.tracks if getattr(t, "visible", False)),
+                default=0.0,
+            )
+            cc = self.continuous_calib.step(
+                frame,
+                fsm_state=self.shot_detector.state.value,
+                max_speed=prev_max_speed,
+            )
+            self.calibration = cc.calibration
+            self.calibration_status = cc.status
+            cc_status = cc.status
+            if cc.freeze_verdicts:
+                self.frame_index += 1
+                idx = self.frame_index
+                self._last_striker_center = None
+                self._locked_shot_owner = None
+                self.last_completed_shot_result = None
+                self.shot_detector.reset()
+                self.tracker.reset()
+                warped = self.calibration.warp(frame)
+                annotated = warped.copy() if warped is not None and warped.size > 0 else np.zeros((600, 600, 3), dtype=np.uint8)
+                import cv2
+                cv2.putText(annotated, cc.status.upper(), (15, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 165, 255), 2)
+                cv2.putText(annotated, cc.message[:64], (15, 65), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 165, 255), 1)
+                paused_ui = "UNKNOWN" if self.game.shots else "NO_SHOT"
+                self.debug_logger.write_frame(
+                    frame_number=idx,
+                    board_valid=False,
+                    fsm_state=ShotState.READY.value,
+                    striker=None,
+                    coins=[],
+                    tracks=[],
+                    pocket_candidates=[],
+                    verdict=None,
+                    score_p1=self.game.score_player1,
+                    score_p2=self.game.score_player2,
+                    active_turn=self.turn_manager.current_turn,
+                    shot_owner=None,
+                    shot_number=None,
+                    ui_state=paused_ui,
+                    calibration_state=cc.status,
+                )
+                return FrameResult(
+                    idx, warped, annotated, None, [], [],
+                    ShotState.READY.value, None, None, None,
+                    striker_baseline_side="unknown",
+                    board_valid=False,
+                    board_validation_message=cc.message,
+                    live_state=LiveUmpireState.BOARD_NOT_DETECTED,
+                    live_message=cc.message,
+                    ui_state=paused_ui,
+                    calibration_state=cc.status,
+                )
+
+        return self.process_board_view(self.calibration.warp(frame), calibration_state_override=cc_status)
+
+    def process_board_view(
+        self,
+        board: np.ndarray,
+        calibration_state_override: Optional[str] = None,
+    ) -> FrameResult:
         """Process an already top-down board view."""
         t_start = time.perf_counter()
         self.frame_index += 1
@@ -215,8 +324,36 @@ class FairStrikePipeline:
         # --- Continuous Board Validation Gate ---
         val = validate_board_view(board)
         if not val.valid:
+            if self.tracer.has_active_attempt:
+                bad_snap = self.tracer.build_frame_snapshot(
+                    frame_id=index,
+                    board_visible=False,
+                    striker=None,
+                    coins=[],
+                    tracks=[],
+                    shot_detector_state=ShotState.READY.value,
+                )
+                self.tracer.append_frame(bad_snap)
+                cur_turn = self.turn_manager.current_turn
+                cur_color = (
+                    self.turn_manager.player1_color if cur_turn == "player1" else self.turn_manager.player2_color
+                )
+                self.last_trace_path = self.tracer.finalize_attempt(
+                    shot_number=None,
+                    status="aborted_invalid_board",
+                    after_board=board,
+                    rule_inputs={"board_valid": False, "validation_message": val.message},
+                    rule_outputs={"result": "ABORTED", "reason": val.message},
+                    score_after={"player1": self.game.score_player1, "player2": self.game.score_player2},
+                    active_player_end={
+                        "turn": cur_turn,
+                        "name": self.turn_manager.current_player_name,
+                        "color": cur_color,
+                    },
+                )
             self._last_striker_center = None
             self._locked_shot_owner = None
+            self.last_completed_shot_result = None
             # Gating: when board view is invalid, reset tracker and shot detector
             # so no spurious movement, ghost tracks, or timeout fouls are generated.
             self.shot_detector.reset()
@@ -227,6 +364,24 @@ class FairStrikePipeline:
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
             cv2.putText(annotated, val.message[:60], (15, 65),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 255), 1)
+            invalid_ui = "UNKNOWN" if self.game.shots else "NO_SHOT"
+            self.debug_logger.write_frame(
+                frame_number=index,
+                board_valid=False,
+                fsm_state=ShotState.READY.value,
+                striker=None,
+                coins=[],
+                tracks=[],
+                pocket_candidates=[],
+                verdict=None,
+                score_p1=self.game.score_player1,
+                score_p2=self.game.score_player2,
+                active_turn=self.turn_manager.current_turn,
+                shot_owner=None,
+                shot_number=None,
+                ui_state=invalid_ui,
+                calibration_state=CALIBRATION_STATUS_LOST,
+            )
             return FrameResult(
                 index, board, annotated, None, [], [],
                 ShotState.READY.value, None, None, None,
@@ -236,6 +391,7 @@ class FairStrikePipeline:
                 live_state=LiveUmpireState.BOARD_NOT_DETECTED,
                 live_message=f"Board not detected – waiting for board ({val.message}).",
                 ui_state="UNKNOWN" if self.game.shots else "NO_SHOT",
+                calibration_state=CALIBRATION_STATUS_LOST,
             )
 
         striker_result = detect_striker(
@@ -255,6 +411,14 @@ class FairStrikePipeline:
         prev_fsm_state = self.shot_detector.state
         tracks = self.tracker.update(detections, index)
         shot = self.shot_detector.update(tracks, index)
+        trace_snap = self.tracer.build_frame_snapshot(
+            frame_id=index,
+            board_visible=True,
+            striker=striker,
+            coins=coins,
+            tracks=tracks,
+            shot_detector_state=self.shot_detector.state.value,
+        )
         if prev_fsm_state == ShotState.READY and self.shot_detector.state != ShotState.READY:
             self._shot_start_board = (
                 self._pre_shot_board.copy() if self._pre_shot_board is not None else board.copy()
@@ -271,20 +435,34 @@ class FairStrikePipeline:
                 for t in tracks
                 if t.group == "coin" and t.visible
             ]
-            # Lock the authoritative shot owner immediately at shot start:
-            # - Before any shot has been played, allow settled baseline to sync starter.
-            # - During match, prefer authoritative TurnManager unless >= 3 pre-shot frames
-            #   unambiguously confirmed an opposite-baseline shot.
+            # TurnManager is the single source of truth for shot ownership (Req 5).
+            # A striker placed on the opponent's baseline does NOT silently switch turn.
             locked_side = self.shot_detector._shot_baseline_side
             settled_n = getattr(self.shot_detector, "_ready_settled_count", 0)
-            if locked_side in ("player1", "player2") and (len(self.game.shots) == 0 or settled_n >= 3):
-                self._locked_shot_owner = locked_side
-            else:
-                self._locked_shot_owner = self.turn_manager.current_turn
+            self._locked_shot_owner = self.turn_manager.current_turn
             owner_name = (
                 self.turn_manager.player1_name
                 if self._locked_shot_owner == "player1"
                 else self.turn_manager.player2_name
+            )
+            self.tracer.start_attempt(
+                attempt_hint=self.shot_detector.shot_count + 1,
+                start_snap=trace_snap,
+                before_board=self._shot_start_board,
+                score_before={
+                    "player1": self.turn_manager.score_player1,
+                    "player2": self.turn_manager.score_player2,
+                },
+                active_player_start={
+                    "turn": self.turn_manager.current_turn,
+                    "name": self.turn_manager.current_player_name,
+                    "color": (
+                        self.turn_manager.player1_color
+                        if self.turn_manager.current_turn == "player1"
+                        else self.turn_manager.player2_color
+                    ),
+                    "locked_shot_owner": self._locked_shot_owner,
+                },
             )
             self.log_event(
                 event_type="SHOT_STARTED",
@@ -297,44 +475,118 @@ class FairStrikePipeline:
                 },
             )
         elif self.shot_detector.state == ShotState.READY and shot is None:
+            if self.tracer.has_active_attempt:
+                self.tracer.append_frame(trace_snap)
+                cur_turn = self.turn_manager.current_turn
+                cur_color = (
+                    self.turn_manager.player1_color if cur_turn == "player1" else self.turn_manager.player2_color
+                )
+                self.last_trace_path = self.tracer.finalize_attempt(
+                    shot_number=None,
+                    status="aborted_cancelled",
+                    after_board=board,
+                    rule_inputs={"shot_info": None},
+                    rule_outputs={"result": "CANCELLED"},
+                    score_after={"player1": self.game.score_player1, "player2": self.game.score_player2},
+                    active_player_end={
+                        "turn": cur_turn,
+                        "name": self.turn_manager.current_player_name,
+                        "color": cur_color,
+                    },
+                )
             self._locked_shot_owner = None
             self._pre_shot_board = board.copy()
             self._pre_shot_detections = list(detections)
+            self.tracer.record_ready_frame(trace_snap, board)
+        elif self.tracer.has_active_attempt:
+            self.tracer.append_frame(trace_snap)
+        elif shot is not None:
+            self.tracer.start_attempt(
+                attempt_hint=shot.shot_number,
+                start_snap=trace_snap,
+                before_board=self._shot_start_board or board,
+                score_before={
+                    "player1": self.turn_manager.score_player1,
+                    "player2": self.turn_manager.score_player2,
+                },
+                active_player_start={
+                    "turn": self.turn_manager.current_turn,
+                    "name": self.turn_manager.current_player_name,
+                    "color": (
+                        self.turn_manager.player1_color
+                        if self.turn_manager.current_turn == "player1"
+                        else self.turn_manager.player2_color
+                    ),
+                    "locked_shot_owner": self._locked_shot_owner,
+                },
+            )
         annotated = draw_detections(board, detections)
 
         verdict, evidence_path = None, None
         if shot is not None:
             t_eval_start = time.perf_counter()
-            verdict = self.rule_engine.evaluate(RuleContext(shot, board.shape[1]))
-            verdict, evidence_path = self._record_shot(board, detections, shot, verdict)
+            raw_verdict = self.rule_engine.evaluate(
+                RuleContext(
+                    shot,
+                    board.shape[1],
+                    queen_pending_cover=(self.turn_manager.queen_status == "pending_cover"),
+                    queen_claimer=self.turn_manager.queen_claimer,
+                    active_player=self.turn_manager.current_turn,
+                )
+            )
+            verdict, evidence_path = self._record_shot(board, detections, shot, raw_verdict)
+            end_turn = self.turn_manager.current_turn
+            end_color = (
+                self.turn_manager.player1_color if end_turn == "player1" else self.turn_manager.player2_color
+            )
+            self.last_trace_path = self.tracer.finalize_attempt(
+                shot_number=shot.shot_number,
+                status="completed",
+                after_board=board,
+                rule_inputs={
+                    "board_size": int(board.shape[1]),
+                    "locked_shot_owner": self._locked_shot_owner,
+                    "shot": shot.to_dict(),
+                },
+                rule_outputs={
+                    "raw_result": raw_verdict.result,
+                    "raw_primary_rule_id": raw_verdict.primary_rule_id,
+                    "raw_outcomes": [
+                        {"rule_id": o.rule_id, "name": o.name, "status": o.status, "message": o.message, "evidence": o.evidence}
+                        for o in raw_verdict.outcomes
+                    ],
+                    "final_result": verdict.result,
+                    "final_primary_rule_id": verdict.primary_rule_id,
+                    "final_reason": getattr(verdict, "reason", ""),
+                    "final_confidence": float(getattr(verdict, "confidence", 0.0)),
+                    "final_outcomes": [
+                        {"rule_id": o.rule_id, "name": o.name, "status": o.status, "message": o.message, "evidence": o.evidence}
+                        for o in verdict.outcomes
+                    ],
+                    "evidence_path": self._relative(evidence_path) if evidence_path else "",
+                },
+                score_after={
+                    "player1": self.game.score_player1,
+                    "player2": self.game.score_player2,
+                },
+                active_player_end={
+                    "turn": end_turn,
+                    "name": self.turn_manager.current_player_name,
+                    "color": end_color,
+                },
+            )
             eval_ms = (time.perf_counter() - t_eval_start) * 1000.0
             self._shot_eval_latencies_ms.append(eval_ms)
             if len(self._shot_eval_latencies_ms) > 50:
                 self._shot_eval_latencies_ms = self._shot_eval_latencies_ms[-50:]
             self._locked_shot_owner = None
 
-        # Geometric baseline evaluation & diagnostics
+        # Geometric baseline evaluation & diagnostics (read-only; TurnManager remains authoritative)
         diag = evaluate_striker_baseline(
             striker.center if striker else None,
             board.shape[1],
             striker.confidence if striker else 0.0,
         )
-
-        # Auto-sync active player turn at match start (before any shot has completed)
-        # while in READY state if striker is stably placed on a baseline.
-        # Once shots have been recorded, rule-driven turn handoffs stay intact until a shot actually fires.
-        if len(self.game.shots) == 0 and self.shot_detector.state == ShotState.READY and striker is not None:
-            if diag.classification in ("player1", "player2") and diag.confidence >= 0.5:
-                if getattr(self.shot_detector, "_ready_still_frames", 0) >= 2:
-                    if self.turn_manager.current_turn != diag.classification:
-                        old_turn = self.turn_manager.current_turn
-                        self.turn_manager.current_turn = diag.classification
-                        self.game.current_turn = diag.classification
-                        self.log_event(
-                            event_type="TURN_AUTOSYNCED_READY",
-                            message=f"Active turn synced to {diag.classification} ({self.turn_manager.current_player_name}) based on striker placement.",
-                            details={"old_turn": old_turn, "new_turn": diag.classification, "confidence": diag.confidence},
-                        )
 
         # Live baseline side of the striker in THIS frame:
         # 1. If a shot is in progress, use the locked shot baseline side (authoritative shot owner)
@@ -403,6 +655,7 @@ class FairStrikePipeline:
             else:
                 ui_state = "VALID"
         elif self.shot_detector.state in (ShotState.STRIKER_MOVING, ShotState.OBJECTS_MOVING):
+            self.last_completed_shot_result = None
             ui_state = "IN_PROGRESS"
         elif self.last_completed_shot_result is not None and self.last_completed_shot_result.verdict is not None:
             last_v = self.last_completed_shot_result.verdict
@@ -428,9 +681,50 @@ class FairStrikePipeline:
             processing_ms=round(proc_ms, 2),
             locked_shot_owner=self._locked_shot_owner,
             ui_state=ui_state,
+            calibration_state=calibration_state_override or CALIBRATION_STATUS_OK,
         )
         if shot is not None and verdict is not None:
             self.last_completed_shot_result = frame_res
+        completed_shot_owner = (
+            self.game.shots[-1].get("shot_owner")
+            if (shot is not None and self.game.shots)
+            else self._locked_shot_owner
+        )
+        p_candidates = collect_pocket_candidates(tracks, board.shape[1], shot)
+        self.calibration_status = frame_res.calibration_state
+        self.debug_logger.write_frame(
+            frame_number=index,
+            board_valid=True,
+            fsm_state=self.shot_detector.state.value,
+            striker=striker,
+            coins=coins,
+            tracks=tracks,
+            pocket_candidates=p_candidates,
+            verdict=verdict.result if verdict is not None else None,
+            score_p1=self.game.score_player1,
+            score_p2=self.game.score_player2,
+            active_turn=self.turn_manager.current_turn,
+            shot_owner=completed_shot_owner,
+            shot_number=shot.shot_number if shot is not None else None,
+            ui_state=ui_state,
+            calibration_state=frame_res.calibration_state,
+        )
+        if shot is not None:
+            last_delta = int(self.game.shots[-1].get("score_delta", 0)) if self.game.shots else 0
+            self.debug_logger.write_shot(
+                frame_number=index,
+                shot=shot,
+                fsm_state=self.shot_detector.state.value,
+                striker=striker,
+                pocket_candidates=p_candidates,
+                verdict=verdict.result if verdict is not None else None,
+                shot_owner=completed_shot_owner,
+                active_turn=self.turn_manager.current_turn,
+                score_p1=self.game.score_player1,
+                score_p2=self.game.score_player2,
+                score_delta=last_delta,
+                calibration_state=frame_res.calibration_state,
+            )
         return frame_res
 
     def _record_shot(self, board, detections, shot: ShotInfo, verdict: Verdict) -> Tuple[Verdict, Optional[Path]]:
@@ -479,30 +773,8 @@ class FairStrikePipeline:
                     reason=uncertain_outcome.message,
                 )
 
-        # --- SHOT OWNER LOCKED AT SHOT START ---
-        # Prefer owner locked when shot started; only fall back cleanly from verified
-        # multi-frame settled pre-shot baseline (never a single post-shot frame).
-        settled_frames = getattr(shot, "locked_settled_frames", 0)
-        if self._locked_shot_owner in ("player1", "player2"):
-            locked_owner = self._locked_shot_owner
-        elif shot.baseline_side in ("player1", "player2") and (len(self.game.shots) == 0 or settled_frames >= 3):
-            locked_owner = shot.baseline_side
-        else:
-            locked_owner = self.turn_manager.current_turn
-
-        if locked_owner in ("player1", "player2") and locked_owner != self.turn_manager.current_turn:
-            old_turn = self.turn_manager.current_turn
-            self.turn_manager.current_turn = locked_owner
-            self.game.current_turn = locked_owner
-            self.log_event(
-                event_type="TURN_AUTOSYNCED",
-                message=(
-                    f"TurnManager synced from '{old_turn}' to locked shot owner '{locked_owner}' "
-                    f"(settled_frames={settled_frames})."
-                ),
-                details={"old_turn": old_turn, "new_turn": locked_owner, "baseline_side": shot.baseline_side},
-            )
-
+        # --- TURN MANAGER IS SINGLE SOURCE OF TRUTH (Req 5) ---
+        # Never override active player from striker baseline mid-shot or across turns.
         prev_turn = self.turn_manager.current_turn
         prev_player_name = self.turn_manager.current_player_name
         prev_player_id = self.turn_manager.current_player_id

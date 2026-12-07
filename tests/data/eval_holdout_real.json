@@ -1,0 +1,73 @@
+{
+  "description": "Separate real calibrated holdout validation set across game_071, game_079, game_132 (never used for threshold tuning).",
+  "frames": [
+    {
+      "frame": "game_071",
+      "frame_index": 0,
+      "image_path": "../../data/games/game_071/board_calibrated.jpg",
+      "striker": [300.0, 498.0],
+      "coins": [
+        {"colour": "queen", "x": 47.0, "y": 314.0},
+        {"colour": "black", "x": 252.0, "y": 26.0},
+        {"colour": "black", "x": 97.0, "y": 73.0},
+        {"colour": "black", "x": 181.0, "y": 133.0},
+        {"colour": "black", "x": 206.0, "y": 405.0},
+        {"colour": "black", "x": 97.0, "y": 475.0},
+        {"colour": "black", "x": 182.0, "y": 517.0},
+        {"colour": "black", "x": 350.0, "y": 509.0},
+        {"colour": "white", "x": 169.0, "y": 57.0},
+        {"colour": "white", "x": 352.0, "y": 187.0},
+        {"colour": "white", "x": 495.0, "y": 204.0},
+        {"colour": "white", "x": 517.0, "y": 307.0},
+        {"colour": "white", "x": 205.0, "y": 316.0},
+        {"colour": "white", "x": 380.0, "y": 404.0}
+      ]
+    },
+    {
+      "frame": "game_079",
+      "frame_index": 1,
+      "image_path": "../../data/games/game_079/board_calibrated.jpg",
+      "striker": [292.0, 493.0],
+      "coins": [
+        {"colour": "black", "x": 270.0, "y": 173.0},
+        {"colour": "black", "x": 288.0, "y": 219.0},
+        {"colour": "black", "x": 148.0, "y": 276.0},
+        {"colour": "black", "x": 181.0, "y": 391.0},
+        {"colour": "black", "x": 35.0, "y": 406.0},
+        {"colour": "black", "x": 169.0, "y": 464.0},
+        {"colour": "white", "x": 158.0, "y": 66.0},
+        {"colour": "white", "x": 414.0, "y": 83.0},
+        {"colour": "white", "x": 213.0, "y": 240.0},
+        {"colour": "white", "x": 158.0, "y": 314.0},
+        {"colour": "white", "x": 222.0, "y": 317.0},
+        {"colour": "white", "x": 563.0, "y": 299.0}
+      ]
+    },
+    {
+      "frame": "game_132",
+      "frame_index": 2,
+      "image_path": "../../data/games/game_132/board_calibrated.jpg",
+      "striker": [313.0, 499.0],
+      "coins": [
+        {"colour": "queen", "x": 303.0, "y": 298.0},
+        {"colour": "black", "x": 88.0, "y": 28.0},
+        {"colour": "black", "x": 555.0, "y": 218.0},
+        {"colour": "black", "x": 355.0, "y": 272.0},
+        {"colour": "black", "x": 371.0, "y": 353.0},
+        {"colour": "black", "x": 134.0, "y": 360.0},
+        {"colour": "black", "x": 297.0, "y": 360.0},
+        {"colour": "black", "x": 332.0, "y": 421.0},
+        {"colour": "black", "x": 168.0, "y": 430.0},
+        {"colour": "white", "x": 317.0, "y": 102.0},
+        {"colour": "white", "x": 143.0, "y": 206.0},
+        {"colour": "white", "x": 163.0, "y": 232.0},
+        {"colour": "white", "x": 404.0, "y": 194.0},
+        {"colour": "white", "x": 389.0, "y": 282.0},
+        {"colour": "white", "x": 342.0, "y": 325.0},
+        {"colour": "white", "x": 478.0, "y": 344.0},
+        {"colour": "white", "x": 176.0, "y": 381.0},
+        {"colour": "white", "x": 327.0, "y": 382.0}
+      ]
+    }
+  ]
+}

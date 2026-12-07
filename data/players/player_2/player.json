@@ -7,9 +7,9 @@
   "email": "player_2@fairstrike.local",
   "avatar": "⚡",
   "bio": "Speed striker",
-  "matches_played": 5,
+  "matches_played": 7,
   "matches_won": 0,
-  "total_shots": 5,
+  "total_shots": 11,
   "total_fouls": 3,
   "total_points": 0,
   "match_ids": [
@@ -17,6 +17,8 @@
     "game_077",
     "game_078",
     "game_079",
-    "game_080"
+    "game_080",
+    "game_133",
+    "game_137"
   ]
 }

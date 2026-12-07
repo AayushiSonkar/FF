@@ -24,6 +24,147 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def compute_shot_outcome(
+    active_player: str,
+    pocketed_coins: Sequence[str] | Optional[List[str]],
+    verdict: str,
+    scores: Dict[str, int],
+    *,
+    player1_color: str = "black",
+    player2_color: str = "white",
+    queen_status: str = "on_board",
+    queen_claimer: Optional[str] = None,
+    require_queen_cover: bool = False,
+) -> Dict[str, Any]:
+    """
+    Pure scoring & turn-transition function (Req 4).
+
+    Never mutates `scores`. Returns a new dictionary:
+      - `scores`: {"player1": int, "player2": int}
+      - `next_player`: "player1" | "player2"
+      - `retained_turn`: bool
+      - `score_delta`: int (points delta for `active_player`)
+      - `queen_status`: str
+      - `queen_claimer`: Optional[str]
+    """
+    p1 = int(scores.get("player1", 0))
+    p2 = int(scores.get("player2", 0))
+    act = active_player if active_player in ("player1", "player2") else "player1"
+    opp = "player2" if act == "player1" else "player1"
+    v_str = str(getattr(verdict, "result", verdict) or "UNKNOWN").upper()
+    pocketed = [str(c).lower().replace("coin_", "") for c in (pocketed_coins or [])]
+
+    p1_col = (player1_color or "black").lower()
+    p2_col = (player2_color or "white").lower()
+    active_color = p1_col if act == "player1" else p2_col
+    opponent_color = p2_col if act == "player1" else p1_col
+
+    q_status = queen_status or "on_board"
+    q_claimer = queen_claimer
+    score_delta = 0
+    retained = False
+
+    if v_str == "FOUL":
+        if act == "player1":
+            p1 = max(0, p1 - 1)
+        else:
+            p2 = max(0, p2 - 1)
+        score_delta = -1
+        retained = False
+        if require_queen_cover and q_status == "pending_cover" and q_claimer == act:
+            q_status = "on_board"
+            q_claimer = None
+    elif v_str in ("UNKNOWN", "NEEDS_REVIEW"):
+        score_delta = 0
+        retained = True
+    else:
+        own_pocketed = False
+        if require_queen_cover and q_status == "pending_cover" and q_claimer == act:
+            if any(c == active_color for c in pocketed):
+                if act == "player1":
+                    p1 += 3
+                else:
+                    p2 += 3
+                score_delta += 3
+                q_status = "covered"
+                q_claimer = None
+            else:
+                q_status = "on_board"
+                q_claimer = None
+
+        for coin in pocketed:
+            if coin == "queen":
+                if require_queen_cover:
+                    covered_same_shot = any(c == active_color for c in pocketed if c != "queen")
+                    if covered_same_shot:
+                        if act == "player1":
+                            p1 += 3
+                        else:
+                            p2 += 3
+                        score_delta += 3
+                        q_status = "covered"
+                        q_claimer = None
+                        own_pocketed = True
+                    else:
+                        q_status = "pending_cover"
+                        q_claimer = act
+                        own_pocketed = True
+                else:
+                    if act == "player1":
+                        p1 += 3
+                    else:
+                        p2 += 3
+                    score_delta += 3
+                    own_pocketed = True
+            elif coin == active_color:
+                if act == "player1":
+                    p1 += 1
+                else:
+                    p2 += 1
+                score_delta += 1
+                own_pocketed = True
+            elif coin == opponent_color:
+                pass
+
+        retained = own_pocketed
+
+    return {
+        "scores": {"player1": p1, "player2": p2},
+        "next_player": act if retained else opp,
+        "retained_turn": retained,
+        "score_delta": score_delta,
+        "queen_status": q_status,
+        "queen_claimer": q_claimer,
+    }
+
+
+def record_shot_outcome(
+    active_player: str,
+    pocketed_coins: Optional[List[str]],
+    verdict: Any,
+    scores: Dict[str, int],
+    *,
+    player1_color: str = "black",
+    player2_color: str = "white",
+    queen_status: str = "on_board",
+    queen_claimer: Optional[str] = None,
+    require_queen_cover: bool = False,
+) -> Tuple[Dict[str, int], str]:
+    """Pure module-level API: (updated_scores, next_player)."""
+    out = compute_shot_outcome(
+        active_player=active_player,
+        pocketed_coins=pocketed_coins,
+        verdict=verdict,
+        scores=scores,
+        player1_color=player1_color,
+        player2_color=player2_color,
+        queen_status=queen_status,
+        queen_claimer=queen_claimer,
+        require_queen_cover=require_queen_cover,
+    )
+    return out["scores"], out["next_player"]
+
+
 @dataclass
 class TurnRecord:
     """Audit record for a single turn in a carrom match."""
@@ -162,9 +303,22 @@ class TurnManager:
         """
         pocketed = pocketed_coins or []
         turn_end = _now_iso()
+        unconfirmed_review = bool(
+            is_needs_review
+            and not is_foul
+            and umpire_override_retain is None
+            and not umpire_notes
+        )
 
-        # Synchronize shot counts if start_shot() was not called prior to record_shot_outcome
-        if not self.active_shot_in_progress:
+        # Synchronize shot counts only for resolved outcomes (VALID, FOUL, or umpire-confirmed).
+        # UNKNOWN / NEEDS_REVIEW leaves player shot counters untouched.
+        if unconfirmed_review:
+            if self.active_shot_in_progress:
+                if self.current_turn == "player1":
+                    self.shots_player1 = max(0, self.shots_player1 - 1)
+                else:
+                    self.shots_player2 = max(0, self.shots_player2 - 1)
+        elif not self.active_shot_in_progress:
             self.shot_number = max(self.shot_number, shot_number)
             if self.current_turn == "player1":
                 self.shots_player1 += 1
@@ -173,92 +327,30 @@ class TurnManager:
         else:
             self.shot_number = max(self.shot_number, shot_number)
 
-        score_gain = 0
-        own_pocketed = False
-
+        verdict_flag = "FOUL" if is_foul else ("NEEDS_REVIEW" if is_needs_review else "VALID")
         if is_foul:
             if self.current_turn == "player1":
                 self.fouls_player1 += 1
-                self.score_player1 = max(0, self.score_player1 - 1)
             else:
                 self.fouls_player2 += 1
-                self.score_player2 = max(0, self.score_player2 - 1)
-            score_gain = -1
-            retained = False
-            if self.require_queen_cover and self.queen_status == "pending_cover" and self.queen_claimer == self.current_turn:
-                self.queen_status = "on_board"
-                self.queen_claimer = None
-        elif is_needs_review:
-            # Uncertain / UNKNOWN outcome: keep score unchanged AND retain current turn until confirmed
-            score_gain = 0
-            retained = True
-        else:
-            # Evaluate persistent queen cover across shots if strict mode enabled
-            if self.require_queen_cover and self.queen_status == "pending_cover" and self.queen_claimer == self.current_turn:
-                active_color = self.player1_color if self.current_turn == "player1" else self.player2_color
-                own_covered = any(str(c).lower().replace("coin_", "") == active_color for c in pocketed)
-                if own_covered:
-                    if self.current_turn == "player1":
-                        self.score_player1 += 3
-                    else:
-                        self.score_player2 += 3
-                    score_gain += 3
-                    self.queen_status = "covered"
-                    self.queen_claimer = None
-                else:
-                    self.queen_status = "on_board"
-                    self.queen_claimer = None
 
-            # Custom Prototype Scoring Policy:
-            # - Own-colour coin pocketed: Shooter +1 and retains turn
-            # - Opponent-colour coin pocketed: NO score transfer (0 pts), does NOT retain turn
-            # - Queen covered: Shooter +3 (+1 per own coin); uncovered queen returns to board (0 pts)
-            active_color = self.player1_color if self.current_turn == "player1" else self.player2_color
-            opponent_color = self.player2_color if self.current_turn == "player1" else self.player1_color
-            for coin in pocketed:
-                c_clean = str(coin).lower().replace("coin_", "")
-                if c_clean == "queen":
-                    if self.require_queen_cover:
-                        covered_same_shot = any(
-                            str(c).lower().replace("coin_", "") == active_color
-                            for c in pocketed if str(c).lower().replace("coin_", "") != "queen"
-                        )
-                        if covered_same_shot:
-                            if self.current_turn == "player1":
-                                self.score_player1 += 3
-                            else:
-                                self.score_player2 += 3
-                            score_gain += 3
-                            self.queen_status = "covered"
-                            self.queen_claimer = None
-                            own_pocketed = True
-                        else:
-                            self.queen_status = "pending_cover"
-                            self.queen_claimer = self.current_turn
-                            own_pocketed = True
-                    else:
-                        if self.current_turn == "player1":
-                            self.score_player1 += 3
-                        else:
-                            self.score_player2 += 3
-                        score_gain += 3
-                        own_pocketed = True
-                elif c_clean == active_color:
-                    if self.current_turn == "player1":
-                        self.score_player1 += 1
-                    else:
-                        self.score_player2 += 1
-                    score_gain += 1
-                    own_pocketed = True
-                elif c_clean == opponent_color:
-                    # Opponent-colour coin pocketed -> NO score transfer, NO subtraction
-                    pass
-                else:
-                    # Unattributed / unverified coin label -> do not award arbitrary score
-                    pass
-
-            # Determine if active player retains turn
-            retained = own_pocketed
+        pure_res = compute_shot_outcome(
+            active_player=self.current_turn,
+            pocketed_coins=pocketed,
+            verdict=verdict_flag,
+            scores={"player1": self.score_player1, "player2": self.score_player2},
+            player1_color=self.player1_color,
+            player2_color=self.player2_color,
+            queen_status=self.queen_status,
+            queen_claimer=self.queen_claimer,
+            require_queen_cover=self.require_queen_cover,
+        )
+        self.score_player1 = pure_res["scores"]["player1"]
+        self.score_player2 = pure_res["scores"]["player2"]
+        self.queen_status = pure_res["queen_status"]
+        self.queen_claimer = pure_res["queen_claimer"]
+        score_gain = pure_res["score_delta"]
+        retained = pure_res["retained_turn"]
 
         # Umpire override explicitly takes precedence over rules and fouls
         if umpire_override_retain is not None:
@@ -408,11 +500,16 @@ class TurnManager:
         shots = getattr(game, "shots", []) or []
         fouls = getattr(game, "fouls", []) or []
         tm.shot_number = max([int(s.get("shot_number", 0) or 0) for s in shots], default=0) or len(shots)
+        resolved_shots = [
+            s
+            for s in shots
+            if str(s.get("result", s.get("verdict", "")) or "").upper() not in ("UNKNOWN", "NEEDS_REVIEW")
+        ]
         tm.shots_player1 = sum(
-            1 for s in shots if s.get("player") in ("player1", tm.player1_name) or s.get("player_id") == tm.player1_id
+            1 for s in resolved_shots if s.get("player") in ("player1", tm.player1_name) or s.get("player_id") == tm.player1_id
         )
         tm.shots_player2 = sum(
-            1 for s in shots if s.get("player") in ("player2", tm.player2_name) or s.get("player_id") == tm.player2_id
+            1 for s in resolved_shots if s.get("player") in ("player2", tm.player2_name) or s.get("player_id") == tm.player2_id
         )
         tm.fouls_player1 = sum(
             1 for f in fouls if f.get("player") in ("player1", tm.player1_name) or f.get("player_id") == tm.player1_id

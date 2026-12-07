@@ -1,0 +1,6 @@
+shot_no,player,expected_result,own_coins_pocketed,opponent_coins_pocketed,queen_pocketed,striker_pocketed,notes
+1,player1,VALID,1,0,0,0,Player 1 pockets own black coin and continues
+2,player1,VALID,0,0,0,0,Player 1 clean miss; turn passes to Player 2
+3,player2,VALID,1,0,0,0,Player 2 pockets own white coin and continues
+4,player2,VALID,0,1,0,0,Player 2 pockets opponent coin only; turn passes to Player 1
+5,player1,FOUL,0,0,0,1,Player 1 striker pocketed (-1 penalty and turn passes)

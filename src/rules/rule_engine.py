@@ -5,6 +5,7 @@ from typing import Any, Dict, Iterable, List, Optional, Protocol, Sequence
 
 from src.board.board_calibration import (
     BOARD_VIEW_SIZE,
+    get_striker_baseline_side,
     is_in_baseline_zone,
     pocket_centers,
     pocket_radius,
@@ -37,6 +38,7 @@ class RuleContext:
     board_size: int = BOARD_VIEW_SIZE
     queen_pending_cover: bool = False
     queen_claimer: Optional[str] = None
+    active_player: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -216,7 +218,7 @@ class StrikerPocketedRule(_BaseRule):
 class StrikerPlacementRule(_BaseRule):
     rule_id = "R002"
     name = "Invalid striker placement"
-    description = "Before the shot starts, the striker must be inside the baseline zone."
+    description = "Before the shot starts, the striker must be inside the active player's baseline zone."
     limitation = (
         "The baseline zone is an approximation (based on board ratios), not the exact official line. "
         "If the calibration is wrong, the placement will be judged wrongly."
@@ -224,16 +226,34 @@ class StrikerPlacementRule(_BaseRule):
 
     def check(self, context: RuleContext) -> RuleOutcome:
         start = context.shot.striker_start
-        facts = {"striker_start": start}
+        active_player = getattr(context, "active_player", None)
+        facts = {
+            "striker_start": start,
+            "baseline_side": getattr(context.shot, "baseline_side", "unknown"),
+            "active_player": active_player,
+        }
         if start is None or "striker_start_unknown" in context.shot.anomalies:
             return self._outcome(
                 STATUS_NEEDS_REVIEW,
                 "Striker placement was not observed before the shot started (needs umpire review).",
                 facts,
             )
-        if is_in_baseline_zone(start, context.board_size):
-            return self._outcome(STATUS_PASS, "The striker was inside the baseline zone.", facts)
-        return self._outcome(STATUS_FOUL, "The striker was outside the baseline zone before the shot.", facts)
+        if not is_in_baseline_zone(start, context.board_size):
+            return self._outcome(STATUS_FOUL, "The striker was outside the baseline zone before the shot.", facts)
+        if active_player in ("player1", "player2"):
+            actual_side = getattr(context.shot, "baseline_side", "unknown")
+            if actual_side not in ("player1", "player2"):
+                actual_side = get_striker_baseline_side(start, context.board_size)
+            if actual_side in ("player1", "player2") and actual_side != active_player:
+                return self._outcome(
+                    STATUS_NEEDS_REVIEW,
+                    (
+                        f"Striker started on {actual_side} baseline during {active_player}'s turn; "
+                        "flagged as wrong-baseline ambiguity (requires review, turn not switched)."
+                    ),
+                    facts,
+                )
+        return self._outcome(STATUS_PASS, "The striker was inside the valid baseline zone.", facts)
 
 
 class IllegalShotStateRule(_BaseRule):
@@ -358,8 +378,32 @@ class RuleEngine:
             first = next(o for o in outcomes if o.status == STATUS_NEEDS_REVIEW)
             return Verdict(RESULT_NEEDS_REVIEW, outcomes, confidence=min(base_conf, 0.65), reason=first.message)
 
-        # Evidence integrity gate ("No Coin Pocketed" / VALID must be supported by before/after coin counts):
+        # Evidence integrity gate: never default to VALID when evidence is missing or ambiguous.
         shot = context.shot
+        anoms = set(getattr(shot, "anomalies", []) or [])
+        if "frame_drop" in anoms or "hand_occlusion" in anoms:
+            return Verdict(
+                RESULT_UNKNOWN,
+                outcomes,
+                confidence=0.35,
+                reason=f"Insufficient visual evidence ({', '.join(sorted(anoms))}).",
+            )
+        if shot.striker_start is None or base_conf < 0.60:
+            return Verdict(
+                RESULT_UNKNOWN,
+                outcomes,
+                confidence=min(base_conf, 0.4),
+                reason="Striker start position or visual evidence confidence is too low to certify shot.",
+            )
+        moved_ids = getattr(shot, "moved_coin_ids", []) or []
+        if float(getattr(shot, "max_striker_speed", 0.0)) < 3.0 and not moved_ids:
+            return Verdict(
+                RESULT_UNKNOWN,
+                outcomes,
+                confidence=0.35,
+                reason="Insufficient striker movement evidence (possible noise or incomplete trajectory).",
+            )
+
         pockets = getattr(shot, "pocketed_coins", []) or []
         coins_before = int(getattr(shot, "coins_before", 0) or 0)
         coins_after = int(getattr(shot, "coins_after", 0) or 0)
@@ -367,13 +411,40 @@ class RuleEngine:
         if (
             coins_before > 0
             and len(lost_ids) > len(pockets)
-            and (coins_before - coins_after) > (len(pockets) + 1)
+            and (coins_before - coins_after) > len(pockets)
         ):
             reason = (
-                f"Not enough evidence: {coins_before - coins_after} coin(s) vanished "
+                f"Coin count mismatch without matching pocket: {coins_before - coins_after} coin(s) vanished "
                 f"(before={coins_before}, after={coins_after}, pocketed={len(pockets)})."
             )
             return Verdict(RESULT_UNKNOWN, outcomes, confidence=0.35, reason=reason)
+
+        # Cross-check pocket claims against settled before/after coin counts (Req 4)
+        if pockets and coins_before > 0 and coins_after >= coins_before:
+            return Verdict(
+                RESULT_UNKNOWN,
+                outcomes,
+                confidence=0.40,
+                reason=(
+                    f"Pocket claim {pockets} conflicts with settled board counts "
+                    f"(before={coins_before}, after={coins_after})."
+                ),
+            )
+        before_by_color = getattr(shot, "coins_before_by_color", None) or {}
+        after_by_color = getattr(shot, "coins_after_by_color", None) or {}
+        if pockets and before_by_color and after_by_color and (coins_before - coins_after) == len(pockets):
+            for color in ("black", "white", "queen"):
+                claimed_n = pockets.count(color)
+                if claimed_n > 0:
+                    before_n = int(before_by_color.get(color, 0))
+                    after_n = int(after_by_color.get(color, 0))
+                    if before_n > 0 and (before_n - after_n) < claimed_n and (coins_before - coins_after) < claimed_n:
+                        return Verdict(
+                            RESULT_UNKNOWN,
+                            outcomes,
+                            confidence=0.40,
+                            reason=f"Color count mismatch for pocketed {color}: {before_n} -> {after_n}.",
+                        )
 
         summary = (
             f"Legal shot with verified pocketed coin(s): {', '.join(pockets)}."

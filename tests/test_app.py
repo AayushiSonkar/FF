@@ -16,8 +16,6 @@ PAGES = [
     "Player Profile",
     "Player Management",
     "Start Game",
-    "Camera/Board",
-    "Calibration",
     "Live Detection",
     "Scoreboard & Turn",
     "Shot Result",
@@ -87,52 +85,52 @@ def _button(app, label):
     return next(b for b in app.button if b.label == label)
 
 
-def _open_camera_page(monkeypatch, devices):
+def _open_live_camera_page(monkeypatch, devices, tmp_path=None):
     import src.camera.phone_camera as phone_camera
+    from src import config
+    from src.game_manager import create_game
+
+    if tmp_path is not None:
+        monkeypatch.setattr(config, "GAMES_DIR", tmp_path)
     monkeypatch.setattr(phone_camera, "default_capture_factory", devices)
     app = streamlit_testing.AppTest.from_file(APP_PATH, default_timeout=30)
     app.run()
-    app.sidebar.radio[0].set_value("Camera/Board").run()
+    app.session_state["game"] = create_game(tmp_path or config.GAMES_DIR, player1_name="P1", player2_name="P2")
+    app.sidebar.radio[0].set_value("Live Detection").run()
     return app
 
 
-def test_detect_select_test_and_capture_use_the_chosen_camera(monkeypatch):
+def test_detect_select_and_test_camera_inside_live_detection(monkeypatch, tmp_path):
     devices = _FakeDevices(working={1})
-    app = _open_camera_page(monkeypatch, devices)
+    app = _open_live_camera_page(monkeypatch, devices, tmp_path)
     assert not any(c.isOpened() for c in devices.created)  # page load opens no camera
 
-    _button(app, "Detect Cameras").click().run()
+    next(b for b in app.button if b.label == "Scan Connected Cameras").click().run()
     assert app.session_state.camera_select_index == 1  # first camera that really delivered a frame
     devices.sources.clear()
 
-    _button(app, "Test Selected Camera").click().run()
-    assert set(devices.sources) == {1}  # the selected index (not 0) reached OpenCV
+    _button(app, "🔌 Test Video Stream").click().run()
+    assert set(devices.sources) == {1}  # the selected index reached OpenCV
     assert any("real frame" in s.value for s in app.success)
     assert app.session_state.camera_status.startswith("Connected")
-
-    _button(app, "Capture Board Frame").click().run()
-    assert any("Board frame captured successfully." in s.value for s in app.success)
-    assert app.session_state.frame is not None and app.session_state.frame.shape == (480, 640, 3)
     assert all(c.released for c in devices.created)  # nothing left open
 
 
-def test_selected_camera_survives_page_changes(monkeypatch):
-    app = _open_camera_page(monkeypatch, _FakeDevices(working={2}))
-    _button(app, "Detect Cameras").click().run()
+def test_selected_camera_survives_page_changes(monkeypatch, tmp_path):
+    app = _open_live_camera_page(monkeypatch, _FakeDevices(working={2}), tmp_path)
+    next(b for b in app.button if b.label == "Scan Connected Cameras").click().run()
     assert app.session_state.camera_select_index == 2
     app.sidebar.radio[0].set_value("Settings/About").run()
-    app.sidebar.radio[0].set_value("Camera/Board").run()
+    app.sidebar.radio[0].set_value("Live Detection").run()
     assert app.session_state.camera_select_index == 2
 
 
-def test_camera_without_frames_shows_an_error_and_never_fake_success(monkeypatch):
+def test_camera_without_frames_shows_an_error_and_never_fake_success(monkeypatch, tmp_path):
     devices = _FakeDevices(working=set())
-    app = _open_camera_page(monkeypatch, devices)
-    _button(app, "Test Selected Camera").click().run()
+    app = _open_live_camera_page(monkeypatch, devices, tmp_path)
+    _button(app, "🔌 Test Video Stream").click().run()
     assert app.error and not any("real frame" in s.value for s in app.success)
     assert app.session_state.camera_status == "No frame received"
-    _button(app, "Capture Board Frame").click().run()
-    assert app.session_state.frame is None
     assert all(c.released for c in devices.created)
 
 

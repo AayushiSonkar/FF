@@ -1,18 +1,14 @@
 """
 FairStrike - board_selection.py
-Manual board-corner selection (fallback when automatic detection fails).
-
-In Streamlit the corners come from number inputs. This module provides validation, preview drawing and
-JSON save/load. Optional: `python -m src.board.board_selection <image>` offers mouse-click
-selection (manual use only, not covered by automated tests).
+Numeric board-corner validation, geometry preview drawing, and JSON persistence.
+Manual click / OpenCV window corner selection has been removed in favour of automatic calibration.
 """
 
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Optional, Sequence
 
 import cv2
 import numpy as np
@@ -83,44 +79,3 @@ def load_calibration(game_id: str, games_dir: Optional[Path] = None, size: int =
         return compute_calibration(corners, size)
     except ValueError:
         return None
-
-
-def select_corners_with_mouse(frame: np.ndarray, window_name: str = "Click 4 board corners") -> Optional[List[List[float]]]:
-    """
-    Click 4 corners in an OpenCV window. ENTER = confirm, ESC = cancel.
-    MANUAL USE ONLY (do not run from inside Streamlit).
-    """
-    clicks: List[List[float]] = []
-
-    def on_mouse(event, x, y, flags, param):
-        if event == cv2.EVENT_LBUTTONDOWN and len(clicks) < 4:
-            clicks.append([float(x), float(y)])
-
-    cv2.namedWindow(window_name)
-    cv2.setMouseCallback(window_name, on_mouse)
-    result: Optional[List[List[float]]] = None
-    while True:
-        view = frame.copy()
-        for x, y in clicks:
-            cv2.circle(view, (int(x), int(y)), 6, (0, 0, 255), -1)
-        cv2.imshow(window_name, view)
-        key = cv2.waitKey(30) & 0xFF
-        if key == 27:
-            break
-        if key == 13 and len(clicks) == 4:
-            result = [list(p) for p in clicks]
-            break
-    cv2.destroyWindow(window_name)
-    return result
-
-
-if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python -m src.board.board_selection <image_path>")
-        raise SystemExit(1)
-    image = cv2.imread(sys.argv[1])
-    if image is None:
-        print("Could not read image:", sys.argv[1])
-        raise SystemExit(1)
-    picked = select_corners_with_mouse(image)
-    print("Selected corners:", picked)

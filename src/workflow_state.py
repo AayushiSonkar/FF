@@ -47,8 +47,6 @@ ALL_PAGES: List[str] = [
     "Player Profile",
     "Player Management",
     "Start Game",
-    "Camera/Board",
-    "Calibration",
     "Live Detection",
     "Scoreboard & Turn",
     "Shot Result",
@@ -68,8 +66,6 @@ PAGE_GROUPS: Dict[str, List[str]] = {
         "Player Profile",
         "Player Management",
         "Start Game",
-        "Camera/Board",
-        "Calibration",
     ],
     "Match": [
         "Live Detection",
@@ -96,7 +92,6 @@ REVIEW_AND_SYSTEM_PAGES = {
     "Player Profile",
     "Player Management",
     "Start Game",
-    "Camera/Board",
     "Match Results",
     "Evidence",
     "Game History",
@@ -249,7 +244,6 @@ def workflow_steps_status(state: Any) -> List[Dict[str, Any]]:
     stage = compute_stage(state)
     p_ok = players_ready(state) or match_created(state)
     m_ok = match_created(state)
-    c_ok = camera_ready(state)
     cal_ok = calibration_ready(state)
     live_active = bool(_sget(state, "live_active", False)) and detection_ready(state)
     ended = stage == SessionStage.MATCH_ENDED
@@ -258,10 +252,9 @@ def workflow_steps_status(state: Any) -> List[Dict[str, Any]]:
     return [
         {"key": "players", "label": "1. Select Players", "page": "Start Game", "done": p_ok},
         {"key": "match", "label": "2. Start Match", "page": "Start Game", "done": m_ok},
-        {"key": "camera", "label": "3. Capture Board", "page": "Camera/Board", "done": c_ok},
-        {"key": "calib", "label": "4. Calibrate Board", "page": "Calibration", "done": cal_ok and m_ok},
-        {"key": "live", "label": "5. Live Umpiring", "page": "Live Detection", "done": live_active or has_shots or ended},
-        {"key": "results", "label": "6. Match Results", "page": "Match Results", "done": ended},
+        {"key": "calib", "label": "3. Auto-Calibrate Board", "page": "Live Detection", "done": cal_ok and m_ok},
+        {"key": "live", "label": "4. Live Umpiring", "page": "Live Detection", "done": live_active or has_shots or ended},
+        {"key": "results", "label": "5. Match Results", "page": "Match Results", "done": ended},
     ]
 
 
@@ -273,31 +266,25 @@ def next_step_info(state: Any) -> Dict[str, str]:
             "target_page": "Start Game",
             "reason": "Select both players, assign Black/White coins, and start a match.",
         }
-    if stage == SessionStage.MATCH_CREATED:
+    if stage in (SessionStage.MATCH_CREATED, SessionStage.CAMERA_READY):
         return {
-            "label": "Setup Camera & Capture Frame",
-            "target_page": "Camera/Board",
-            "reason": "Connect a camera or upload a board image to capture the working board frame.",
-        }
-    if stage == SessionStage.CAMERA_READY:
-        return {
-            "label": "Calibrate 4 Board Corners",
-            "target_page": "Calibration",
-            "reason": "Click or auto-detect the 4 corners of the carrom board and apply calibration.",
+            "label": "Open Live Umpiring & Press Start",
+            "target_page": "Live Detection",
+            "reason": "Open Live Detection and press Start — the camera will auto-calibrate and lock the board.",
         }
     if stage == SessionStage.CALIBRATED:
         game = _sget(state, "game")
         has_shots = bool(getattr(game, "shots", []))
         if has_shots:
             return {
-                "label": "Continue Live Detection / End Match",
+                "label": "Continue Live Umpiring / End Match",
                 "target_page": "Live Detection",
                 "reason": "Continue umpiring shots on Live Detection or finalize on Match Results.",
             }
         return {
-            "label": "Start Live Detection",
+            "label": "Start Live Umpiring",
             "target_page": "Live Detection",
-            "reason": "Board is calibrated. Open Live Detection to start umpiring.",
+            "reason": "Board is locked. Open Live Detection to start umpiring.",
         }
     if stage == SessionStage.LIVE_RUNNING:
         return {
@@ -320,23 +307,6 @@ def check_page_access(page: str, state: Any) -> Tuple[bool, str, str, str]:
     if page in REVIEW_AND_SYSTEM_PAGES:
         return True, "", "", ""
 
-    if page == "Calibration":
-        if not match_created(state):
-            return (
-                False,
-                "Please start a new game first on the Start Game page (so calibration belongs to that game).",
-                "Start Game",
-                "Start a New Game",
-            )
-        if not camera_ready(state):
-            return (
-                False,
-                "No camera/board frame captured yet. Capture or upload a board image on Camera/Board first.",
-                "Camera/Board",
-                "Go to Camera/Board Setup",
-            )
-        return True, "", "", ""
-
     if page == "Live Detection":
         if not match_created(state):
             return (
@@ -344,31 +314,6 @@ def check_page_access(page: str, state: Any) -> Tuple[bool, str, str, str]:
                 "No active match session. Create a match on Start Game first.",
                 "Start Game",
                 "Start Match",
-            )
-        game = _sget(state, "game")
-        if is_match_ended(game):
-            # Allowed to render concluded-match summary card inside page_live_detection
-            return True, "", "", ""
-        if not camera_ready(state):
-            return (
-                False,
-                "No verified camera or board frame is available yet. Capture a frame on Camera/Board first.",
-                "Camera/Board",
-                "Go to Camera/Board Setup",
-            )
-        if not calibration_ready(state):
-            return (
-                False,
-                "Board calibration is missing or invalidated. Calibrate the 4 corners on Calibration first.",
-                "Calibration",
-                "Go to Calibration",
-            )
-        if not detection_ready(state):
-            return (
-                False,
-                "Detection pipeline is not initialized for the current match and calibration.",
-                "Calibration",
-                "Re-apply Calibration",
             )
         return True, "", "", ""
 
@@ -597,12 +542,33 @@ def transition_apply_calibration(
 
 
 def transition_start_live(state: MutableMapping[str, Any]) -> bool:
-    if not detection_ready(state):
+    game = _sget(state, "game")
+    if not match_created(state) or is_match_ended(game):
         return False
     if bool(_sget(state, "live_active", False)):
         return False
+    if not detection_ready(state):
+        _sset(state, "auto_calib_active", True)
     _sset(state, "live_active", True)
     _sset(state, "preview_active", False)
+    return True
+
+
+def transition_recalibrate(state: MutableMapping[str, Any]) -> bool:
+    """Explicit user-requested recalibration inside Live Umpiring."""
+    game = _sget(state, "game")
+    if not match_created(state) or is_match_ended(game):
+        return False
+    _sset(state, "calibration", None)
+    _sset(state, "pipeline", None)
+    _sset(state, "calib_explicit", False)
+    _sset(state, "calib_frame_digest", None)
+    _sset(state, "last_result", None)
+    _sset(state, "last_shot_result", None)
+    _sset(state, "auto_calib_error", "")
+    _sset(state, "auto_calib_debug_overlay", None)
+    _sset(state, "auto_calib_active", True)
+    _sset(state, "live_active", True)
     return True
 
 
@@ -613,12 +579,14 @@ def transition_stop_camera(state: MutableMapping[str, Any]) -> bool:
     """
     was_active = (
         bool(_sget(state, "live_active", False))
+        or bool(_sget(state, "auto_calib_active", False))
         or bool(_sget(state, "preview_active", False))
         or str(_sget(state, "camera_status", "") or "") not in ("", "Stopped", "Not tested")
     )
     if not was_active:
         return False
     _sset(state, "live_active", False)
+    _sset(state, "auto_calib_active", False)
     _sset(state, "preview_active", False)
     _sset(state, "camera_status", "Stopped")
     return True

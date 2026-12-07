@@ -67,13 +67,14 @@ def _fixture(tmp_path, monkeypatch, starting="player1"):
 # ===========================================================================
 def test_as1_player2_shoots_while_turn_manager_says_player1(tmp_path, monkeypatch):
     """
-    Real-world bug: TurnManager starts with player1, but player2 (Aayushi) shoots first.
-    Expected: auto-sync fires, shot attributed to player2, result = VALID (not NEEDS_REVIEW).
+    Req 5: TurnManager is the single source of truth.
+    When TurnManager=player1 but striker shoots from top baseline (player2),
+    turn MUST NOT silently switch: verdict is NEEDS_REVIEW, turn stays player1.
     """
     p1, p2, game, tm, pipeline, games_dir = _fixture(tmp_path, monkeypatch, starting="player1")
     assert tm.current_turn == "player1"
 
-    # Aayushi (player2) shoots from top baseline (y≈60)
+    # Shot from top baseline (y≈60) while TurnManager=player1
     coins = [("black", (300, 300))]
     s_path = [(300, 60)] + line((300, 60), (300, 200), 8)
     c_path = [coins[0][1]] * len(s_path)
@@ -83,17 +84,17 @@ def test_as1_player2_shoots_while_turn_manager_says_player1(tmp_path, monkeypatc
     assert len(shots) == 1, f"Expected 1 shot, got {len(shots)}"
     shot_res = shots[0]
 
-    # Shot attributed to player2 via baseline auto-sync
-    assert shot_res.shot.baseline_side == "player2", f"baseline_side should be player2, got {shot_res.shot.baseline_side}"
-    assert shot_res.verdict.result == RESULT_VALID, (
-        f"Shot should be VALID (not NEEDS_REVIEW/FOUL), got {shot_res.verdict.result}. "
-        f"Needs review items: {[o.message for o in shot_res.verdict.needs_review_items]}"
+    assert shot_res.shot.baseline_side == "player2"
+    assert shot_res.verdict.result == RESULT_NEEDS_REVIEW, (
+        f"Wrong-baseline shot must be NEEDS_REVIEW (not VALID/FOUL), got {shot_res.verdict.result}"
     )
     assert len(game.shots) == 1
-    assert game.shots[0]["player"] == "player2"
-    assert game.shots[0]["player_name"] == "Aayushi"
-    # After no-pocket shot: turn switches to player1
+    assert game.shots[0]["player"] == "player1"
+    assert game.shots[0]["player_name"] == "Aarushi"
+    # Turn does NOT switch silently on NEEDS_REVIEW; score unchanged
     assert game.current_turn == "player1"
+    assert tm.current_turn == "player1"
+    assert game.score_player1 == 0 and game.score_player2 == 0
 
 
 # ===========================================================================
@@ -118,29 +119,30 @@ def test_as2_stable_baseline_classifier_with_jitter():
 # ===========================================================================
 def test_as3_autosync_then_player1_next_shot(tmp_path, monkeypatch):
     """
-    P2 shoots first (auto-sync), then P1 shoots next.
-    Total shots: 2. P1 shot: 1, P2 shot: 1.
+    Req 5: Wrong-baseline shot flags NEEDS_REVIEW and preserves player1 turn;
+    when P1 then shoots legally from own baseline (y≈520), it is VALID and passes turn to player2.
     """
     p1, p2, game, tm, pipeline, games_dir = _fixture(tmp_path, monkeypatch, starting="player1")
 
     coins = [("black", (300, 300))]
 
-    # Shot 1: Aayushi (P2) shoots from top baseline while TM = player1
+    # Shot 1: Shot from top baseline while TM = player1 -> NEEDS_REVIEW, turn stays player1
     s1 = [(300, 60)] + line((300, 60), (300, 200), 8)
     c1 = [coins[0][1]] * len(s1)
     run_scene(pipeline, s1, c1)
     assert len(game.shots) == 1
-    assert game.shots[0]["player"] == "player2"
-    # After no-pocket: turn → player1
+    assert game.shots[0]["player"] == "player1"
+    assert game.shots[0]["result"] == RESULT_NEEDS_REVIEW
     assert game.current_turn == "player1"
 
-    # Shot 2: Aarushi (P1) shoots from bottom baseline (y≈520)
+    # Shot 2: Aarushi (P1) shoots properly from bottom baseline (y≈520) -> VALID, hands off to player2
     s2 = [(300, 520)] + line((300, 520), (300, 400), 8)
     c2 = [coins[0][1]] * len(s2)
     run_scene(pipeline, s2, c2)
     assert len(game.shots) == 2
     assert game.shots[1]["player"] == "player1"
     assert game.shots[1]["player_name"] == "Aarushi"
+    assert game.shots[1]["result"] == RESULT_VALID
     assert game.current_turn == "player2"
 
 

@@ -16,8 +16,10 @@ from src.objects.detection_common import (
     circle_contrast,
     distance,
     find_circle_candidates,
+    is_green_surround_artifact,
     is_inside_board,
     is_near_any,
+    is_wooden_board_surface,
     radius_score,
     ring_color_stats,
     suppress_duplicates,
@@ -64,12 +66,23 @@ def classify_coin(stats: ColorStats, params: CoinParams = CoinParams(),
     With `ring` (the board colour around the coin) the decision is RELATIVE to the board, which is needed for
     real digital boards (their "black" coins are dark blue-grey, not black). Without it, absolute limits are used.
     """
-    if stats.red_fraction >= params.queen_min_red_fraction:
-        # Red board markings can be circular too. Accept the queen's red/pink hue shades,
+    if (
+        stats.red_fraction >= params.queen_min_red_fraction
+        or (
+            stats.red_fraction >= 0.35
+            and stats.saturation >= 145.0
+            and (stats.hue <= 14.0 or stats.hue >= params.queen_hue_high_min)
+        )
+    ):
+        # Red board markings can be circular too. Accept the queen's red/pink/crimson hue shades,
         # and reject other strong-red circles instead of misclassifying them as black coins.
-        is_queen_hue = stats.hue <= params.queen_hue_low_max or stats.hue >= params.queen_hue_high_min
+        is_queen_hue = (
+            stats.hue <= params.queen_hue_low_max
+            or (stats.hue <= 14.0 and stats.saturation >= 145.0)
+            or stats.hue >= params.queen_hue_high_min
+        )
         if is_queen_hue:
-            return KIND_QUEEN, min(1.0, stats.red_fraction)
+            return KIND_QUEEN, min(1.0, max(stats.red_fraction, 0.72))
         return None
     if ring is not None:
         if stats.value <= ring.value - params.dark_drop:
@@ -84,6 +97,17 @@ def classify_coin(stats: ColorStats, params: CoinParams = CoinParams(),
             and stats.saturation <= params.white_max_saturation
         ):
             return KIND_COIN_WHITE, max(0.0, min(1.0, (ring.saturation - stats.saturation) / 40.0 + 0.4))
+        # Glare-washed white coin on bright wood: wood saturation is washed out by screen
+        # reflection, so brightness separation + low interior saturation carry the signal.
+        if (
+            stats.value >= 235.0
+            and stats.saturation <= 24.0
+            and ring.saturation <= 35.0
+            and stats.value >= ring.value + 10.0
+            and stats.saturation <= ring.saturation - 2.0
+        ):
+            val_boost = (stats.value - ring.value) / 30.0
+            return KIND_COIN_WHITE, max(0.0, min(1.0, 0.45 + 0.4 * val_boost))
         return None
     if stats.value <= params.black_max_value:
         return KIND_COIN_BLACK, max(0.0, min(1.0, (params.black_max_value - stats.value) / params.black_max_value))
@@ -107,6 +131,7 @@ def detect_coins(
     size = board_bgr.shape[1]
     pockets = pocket_centers(size)
     pocket_limit = pocket_radius(size) * 1.05
+    is_wood_board = is_wooden_board_surface(board_bgr)
 
     # Pre-compute exclusion thresholds.
     # 1. Centre rosette: circular printed artwork that generates many false white detections.
@@ -118,7 +143,13 @@ def detect_coins(
     edge_margin = size * params.edge_exclusion_margin       # default 42px each side
 
     found: List[Detection] = []
-    for cand in find_circle_candidates(board_bgr, params.min_radius, params.max_radius):
+    for cand in find_circle_candidates(
+        board_bgr,
+        params.min_radius,
+        params.max_radius,
+        canny_low=25,
+        canny_high=70,
+    ):
         if not is_inside_board(cand.center, cand.radius, size):
             continue
         if is_near_any(cand.center, pockets, pocket_limit):
@@ -127,26 +158,27 @@ def detect_coins(
             continue
 
         contrast = circle_contrast(board_bgr, cand.center, cand.radius)
-        if contrast < params.min_contrast:
-            continue  # neither a clear outline nor a clear colour difference: probably a board marking
-
         color_stats = circle_color_stats(board_bgr, cand.center, cand.radius)
         ring_stats = ring_color_stats(board_bgr, cand.center, cand.radius)
+        glare_white_cand = (
+            color_stats.value >= 235.0
+            and color_stats.saturation <= 24.0
+            and ring_stats.value <= color_stats.value - 8.0
+            and cand.edge_support >= 0.48
+        )
+        min_req_contrast = 5.2 if glare_white_cand else params.min_contrast
+        if contrast < min_req_contrast:
+            continue  # neither a clear outline nor a clear colour difference: probably a board marking
         classified = classify_coin(color_stats, params, ring_stats)
         if classified is None:
             continue
 
         kind, color_score = classified
 
-        # Reject empty dark corner pocket holes framed by green corner brackets when
-        # board calibration corners are slightly wider/shifted.
-        if kind == KIND_COIN_BLACK and is_near_any(cand.center, pockets, pocket_radius(size) * 3.8):
-            if (
-                color_stats.value < 60.0
-                and 35.0 <= ring_stats.hue <= 90.0
-                and ring_stats.saturation >= 90.0
-            ):
-                continue
+        if is_green_surround_artifact(
+            cand.center, size, pockets, pocket_radius(size), color_stats, ring_stats, is_wood_board
+        ):
+            continue
 
         cx, cy = cand.center
 
@@ -176,9 +208,10 @@ def detect_coins(
             continue
 
         # --- Queen-specific extra gate ---
-        # Queens near the board edge are almost certainly board artwork.
+        # Queens in the outermost frame border are almost certainly board artwork,
+        # while a real Queen banked near the cushion sits around >= 6% inset (36px).
         if kind == KIND_QUEEN:
-            queen_margin = size * 0.12          # queen must be in central 76% of board
+            queen_margin = size * 0.06
             if not (queen_margin <= cx <= size - queen_margin
                     and queen_margin <= cy <= size - queen_margin):
                 continue

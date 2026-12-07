@@ -335,12 +335,12 @@ def test_tracker_plus_fsm_settles_despite_hough_jitter_and_post_stop_noise():
 
 def test_pipeline_opening_autosync_and_turn_preservation_after_shot(tmp_path):
     """
-    Full FairStrikePipeline test:
-    1. Game starts with default current_turn='player1' (Aarushi / Bottom), but striker is
-       placed on TOP baseline -> active turn auto-syncs to 'player2' (Aayushi).
-    2. Player 2 takes a shot from TOP baseline and misses -> turn switches to 'player1'.
-    3. Even if the striker rests near TOP baseline for a few frames right after the shot,
-       len(game.shots) > 0 prevents READY auto-sync from wrongly flipping turn back to 'player2'.
+    Req 5 TurnManager Single Source of Truth test:
+    1. Game starts with current_turn='player1' (Aarushi / Bottom), and striker is placed on
+       TOP baseline -> TurnManager MUST NOT silently switch turn to 'player2'.
+    2. A wrong-baseline shot from TOP while active turn is 'player1' -> NEEDS_REVIEW, turn stays 'player1'.
+    3. Starting cleanly with starting_player='player2', Player 2 takes a miss shot from TOP -> VALID,
+       turn passes to 'player1' and remains 'player1' even while striker lingers near TOP baseline.
     """
     cal = compute_calibration([[0, 0], [599, 0], [599, 599], [0, 599]])
     game = create_game(tmp_path, player1_name="Aarushi", player2_name="Aayushi", starting_player="player1")
@@ -349,39 +349,59 @@ def test_pipeline_opening_autosync_and_turn_preservation_after_shot(tmp_path):
 
     assert pipeline.turn_manager.current_turn == "player1"
 
-    # Place striker on TOP baseline -> auto-syncs opening turn to player2
+    # Place striker on TOP baseline -> TurnManager stays player1 (no silent auto-sync)
     res_ready = None
     for _ in range(4):
         pipeline.manual_striker = Detection(KIND_STRIKER, (300.0, 95.0), 21.0, 0.95)
         res_ready = pipeline.process_board_view(board)
 
     assert res_ready.striker_baseline_side == "player2"
-    assert pipeline.turn_manager.current_turn == "player2"
-    assert game.current_turn == "player2"
+    assert pipeline.turn_manager.current_turn == "player1"
+    assert game.current_turn == "player1"
 
-    # Player 2 takes a miss shot downward from TOP baseline, ending near TOP baseline at y=135
+    # Wrong-baseline shot from TOP during player1 turn -> NEEDS_REVIEW, turn stays player1
     for y in (140.0, 210.0, 260.0):
         pipeline.manual_striker = Detection(KIND_STRIKER, (300.0, y), 21.0, 0.95)
         pipeline.process_board_view(board)
-
-    shot_res = None
+    wrong_res = None
     for _ in range(10):
         pipeline.manual_striker = Detection(KIND_STRIKER, (300.0, 135.0), 21.0, 0.95)
         r = pipeline.process_board_view(board)
+        if r.shot is not None:
+            wrong_res = r
+    assert wrong_res is not None
+    assert wrong_res.verdict.result == "NEEDS_REVIEW"
+    assert game.current_turn == "player1"
+
+    # Now verify clean Player 2 shot when TurnManager starts with player2
+    game2 = create_game(tmp_path / "p2", player1_name="Aarushi", player2_name="Aayushi", starting_player="player2")
+    pipe2 = FairStrikePipeline(cal, game2, games_dir=tmp_path / "p2")
+    for _ in range(4):
+        pipe2.manual_striker = Detection(KIND_STRIKER, (300.0, 95.0), 21.0, 0.95)
+        pipe2.process_board_view(board)
+    for y in (140.0, 210.0, 260.0):
+        pipe2.manual_striker = Detection(KIND_STRIKER, (300.0, y), 21.0, 0.95)
+        pipe2.process_board_view(board)
+
+    shot_res = None
+    for _ in range(10):
+        pipe2.manual_striker = Detection(KIND_STRIKER, (300.0, 135.0), 21.0, 0.95)
+        r = pipe2.process_board_view(board)
         if r.shot is not None:
             shot_res = r
 
     assert shot_res is not None
     assert shot_res.shot.baseline_side == "player2"
-    assert len(game.shots) == 1
-    assert game.shots[0]["player"] == "player2"
-    assert game.current_turn == "player1", "Miss must pass turn to player1"
+    assert shot_res.verdict.result == "VALID"
+    assert len(game2.shots) == 1
+    assert game2.shots[0]["player"] == "player2"
+    assert game2.current_turn == "player1", "Miss must pass turn to player1"
 
     # Simulate striker still sitting at y=135 (TOP ROI) while Player 1 waits to retrieve it:
     # must NOT overwrite rule-driven turn back to player2!
     for _ in range(5):
-        pipeline.manual_striker = Detection(KIND_STRIKER, (300.0, 135.0), 21.0, 0.95)
-        pipeline.process_board_view(board)
+        pipe2.manual_striker = Detection(KIND_STRIKER, (300.0, 135.0), 21.0, 0.95)
+        pipe2.process_board_view(board)
 
-    assert game.current_turn == "player1"
-    assert pipeline.turn_manager.current_turn == "player1"
+    assert game2.current_turn == "player1"
+    assert pipe2.turn_manager.current_turn == "player1"

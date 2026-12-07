@@ -51,10 +51,12 @@ class ObjectTracker:
         max_missed: int = 30,
         smoothing: float = 0.6,
         striker_max_distance: float = 140.0,
+        striker_max_missed: int = 8,
     ) -> None:
         self.max_distance = max_distance
         self.striker_max_distance = striker_max_distance
         self.max_missed = max_missed
+        self.striker_max_missed = max(2, int(striker_max_missed))
         self.smoothing = smoothing
         self._tracks: Dict[int, Track] = {}
         self._next_id = 1
@@ -120,7 +122,8 @@ class ObjectTracker:
                     track.velocity = (track.velocity[0] * 0.7, track.velocity[1] * 0.7)
                 else:
                     track.velocity = (0.0, 0.0)
-                if track.missed > self.max_missed:
+                limit = self.striker_max_missed if track.group == "striker" else self.max_missed
+                if track.missed > limit:
                     del self._tracks[track_id]
         return self.tracks
 
