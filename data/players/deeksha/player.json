@@ -7,14 +7,15 @@
   "email": "deeksha@fairstrike.local",
   "avatar": "🏆",
   "bio": "",
-  "matches_played": 3,
-  "matches_won": 2,
-  "total_shots": 32,
-  "total_fouls": 6,
-  "total_points": 19,
+  "matches_played": 4,
+  "matches_won": 3,
+  "total_shots": 34,
+  "total_fouls": 7,
+  "total_points": 20,
   "match_ids": [
     "game_124",
     "game_129",
-    "game_130"
+    "game_130",
+    "game_150"
   ]
 }

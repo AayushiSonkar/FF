@@ -1,23 +1,8 @@
-"""
-FairStrike - turn_manager.py
-Dedicated deterministic turn and scoreboard manager for two-player carrom matches.
-
-Key Engineering Principles:
-1. Turn identification is strictly derived from match state machine and explicit turn management.
-2. A static carrom-board image alone cannot identify player identity.
-3. Every shot is explicitly attributed to the active player.
-4. Turn transitions obey official tournament carrom rules:
-   - Foul detected -> Turn forfeited, switches to opponent.
-   - Valid shot with own coin / queen pocketed -> Player retains turn.
-   - Valid shot with no pocketed coin -> Turn passes to opponent.
-   - Umpire manual confirmation allows human referee override.
-"""
-
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 def _now_iso() -> str:
@@ -43,7 +28,7 @@ def compute_shot_outcome(
       - `scores`: {"player1": int, "player2": int}
       - `next_player`: "player1" | "player2"
       - `retained_turn`: bool
-      - `score_delta`: int (points delta for `active_player`)
+      - `score_delta`: int (net points delta for `active_player`)
       - `queen_status`: str
       - `queen_claimer`: Optional[str]
     """
@@ -116,15 +101,20 @@ def compute_shot_outcome(
                         p2 += 3
                     score_delta += 3
                     own_pocketed = True
-            elif coin == active_color:
+            elif coin == p1_col:
+                p1 += 1
                 if act == "player1":
-                    p1 += 1
+                    score_delta += 1
+                    own_pocketed = True
                 else:
-                    p2 += 1
-                score_delta += 1
-                own_pocketed = True
-            elif coin == opponent_color:
-                pass
+                    score_delta -= 1
+            elif coin == p2_col:
+                p2 += 1
+                if act == "player2":
+                    score_delta += 1
+                    own_pocketed = True
+                else:
+                    score_delta -= 1
 
         retained = own_pocketed
 
@@ -505,11 +495,22 @@ class TurnManager:
             for s in shots
             if str(s.get("result", s.get("verdict", "")) or "").upper() not in ("UNKNOWN", "NEEDS_REVIEW")
         ]
+        def _belongs_to_player(shot: Dict[str, Any], player_key: str, player_name: str, player_id: str) -> bool:
+            return (
+                shot.get("player") in (player_key, player_name)
+                or shot.get("player_name") == player_name
+                or shot.get("player_id") == player_id
+                or shot.get("shooter_id") == player_id
+                or shot.get("shot_owner") == player_key
+            )
+
         tm.shots_player1 = sum(
-            1 for s in resolved_shots if s.get("player") in ("player1", tm.player1_name) or s.get("player_id") == tm.player1_id
+            1 for s in resolved_shots
+            if _belongs_to_player(s, "player1", tm.player1_name, tm.player1_id)
         )
         tm.shots_player2 = sum(
-            1 for s in resolved_shots if s.get("player") in ("player2", tm.player2_name) or s.get("player_id") == tm.player2_id
+            1 for s in resolved_shots
+            if _belongs_to_player(s, "player2", tm.player2_name, tm.player2_id)
         )
         tm.fouls_player1 = sum(
             1 for f in fouls if f.get("player") in ("player1", tm.player1_name) or f.get("player_id") == tm.player1_id

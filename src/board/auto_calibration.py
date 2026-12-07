@@ -55,6 +55,31 @@ def corner_spread_px(corners_stack: List[np.ndarray]) -> float:
     return float(np.percentile(dists, 90))
 
 
+def _stable_corner_cluster(
+    corners_stack: List[np.ndarray], max_deviation_px: float, min_samples: int
+) -> Tuple[List[np.ndarray], float]:
+    """Select a consensus of repeated board quads, dropping occasional detector outliers."""
+    if not corners_stack:
+        return [], float("inf")
+    arr = np.stack([order_corners(c) for c in corners_stack], axis=0).astype(np.float64)
+    best_mask = None
+    best_count = 0
+    # A medoid is safer than the all-frame median when the detector occasionally locks
+    # onto a printed inner rectangle instead of the outer board border.
+    for candidate in arr:
+        per_corner = np.linalg.norm(arr - candidate[None, :, :], axis=2)
+        mask = np.max(per_corner, axis=1) <= max_deviation_px
+        count = int(mask.sum())
+        if count > best_count:
+            best_count = count
+            best_mask = mask
+    if best_mask is None or best_count < min_samples or best_count < (len(arr) + 1) // 2:
+        return [], corner_spread_px(corners_stack)
+    stable = arr[best_mask]
+    spread = corner_spread_px([q for q in stable])
+    return [q.astype(np.float32) for q in stable], spread
+
+
 def classify_calibration_failure(
     frame: Optional[np.ndarray],
     det_result: Optional[BoardDetection] = None,
@@ -195,17 +220,22 @@ class AutoCalibrator:
         elapsed = time.monotonic() - self.started_at
         timed_out = elapsed >= self.cfg.timeout_sec
         exhausted = self.processed_frames >= self.cfg.max_frames
-        enough_frames_sampled = self.processed_frames >= self.cfg.target_frames
+        # Lock as soon as the minimum stable sample is available. The corner-spread
+        # check below still rejects a moving/unstable board, while avoiding a needless
+        # wait for the full target frame budget on an already steady camera.
+        enough_frames_sampled = self.processed_frames >= self.cfg.min_accepted
 
         if not force_finish and not enough_frames_sampled and not timed_out:
             return None
 
         if len(self.accepted_corners) >= self.cfg.min_accepted:
             window = self.accepted_corners[-self.cfg.target_frames:]
-            spread = corner_spread_px(window)
-            if spread <= self.cfg.max_corner_spread_px:
+            stable_window, spread = _stable_corner_cluster(
+                window, self.cfg.max_corner_spread_px, self.cfg.min_accepted
+            )
+            if stable_window and spread <= self.cfg.max_corner_spread_px:
                 median_corners = np.median(
-                    np.stack(window, axis=0), axis=0
+                    np.stack(stable_window, axis=0), axis=0
                 ).astype(np.float32)
                 try:
                     cal = compute_calibration(median_corners, BOARD_VIEW_SIZE)
@@ -220,7 +250,7 @@ class AutoCalibrator:
                             median_corners=order_corners(median_corners),
                             corner_spread_px=round(spread, 2),
                             processed_frames=self.processed_frames,
-                            accepted_frames=len(self.accepted_corners),
+                            accepted_frames=len(stable_window),
                             elapsed_sec=round(elapsed, 2),
                             reason="Board locked",
                             last_raw_frame=ref,

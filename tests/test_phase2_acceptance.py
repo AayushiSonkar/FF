@@ -71,21 +71,21 @@ def test_req4_pure_record_shot_outcome_function():
     assert base_scores == {"player1": 2, "player2": 1}
     assert s1 == {"player1": 3, "player2": 1} and nxt1 == "player1"
 
-    # 2. P1 pockets white (opponent) -> 0 transfer, passes turn to player2
+    # 2. P1 pockets white (opponent) -> point goes to P2, turn passes to player2
     s2, nxt2 = record_shot_outcome("player1", ["white"], "VALID", s1)
-    assert s2 == {"player1": 3, "player2": 1} and nxt2 == "player2"
+    assert s2 == {"player1": 3, "player2": 2} and nxt2 == "player2"
 
     # 3. P2 (white) pockets white -> +1 to P2, retains turn
     s3, nxt3 = record_shot_outcome("player2", ["white"], "VALID", s2)
-    assert s3 == {"player1": 3, "player2": 2} and nxt3 == "player2"
+    assert s3 == {"player1": 3, "player2": 3} and nxt3 == "player2"
 
     # 4. UNKNOWN never alters score or turn
     s4, nxt4 = record_shot_outcome("player2", ["white"], "UNKNOWN", s3)
-    assert s4 == {"player1": 3, "player2": 2} and nxt4 == "player2"
+    assert s4 == {"player1": 3, "player2": 3} and nxt4 == "player2"
 
     # 5. FOUL -1 and switches turn
     s5, nxt5 = record_shot_outcome("player2", [], "FOUL", s4)
-    assert s5 == {"player1": 3, "player2": 1} and nxt5 == "player1"
+    assert s5 == {"player1": 3, "player2": 2} and nxt5 == "player1"
 
 
 def test_req6_1_striker_moves_no_coin_moves_is_valid_and_switches_turn(tmp_path):

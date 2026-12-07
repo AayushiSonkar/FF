@@ -66,16 +66,9 @@ def classify_coin(stats: ColorStats, params: CoinParams = CoinParams(),
     With `ring` (the board colour around the coin) the decision is RELATIVE to the board, which is needed for
     real digital boards (their "black" coins are dark blue-grey, not black). Without it, absolute limits are used.
     """
-    if (
-        stats.red_fraction >= params.queen_min_red_fraction
-        or (
-            stats.red_fraction >= 0.35
-            and stats.saturation >= 145.0
-            and (stats.hue <= 14.0 or stats.hue >= params.queen_hue_high_min)
-        )
-    ):
+    if stats.red_fraction >= params.queen_min_red_fraction:
         # Red board markings can be circular too. Accept the queen's red/pink/crimson hue shades,
-        # and reject other strong-red circles instead of misclassifying them as black coins.
+        # only when red pixels cover enough of the coin face; partial red board artwork is rejected.
         is_queen_hue = (
             stats.hue <= params.queen_hue_low_max
             or (stats.hue <= 14.0 and stats.saturation >= 145.0)

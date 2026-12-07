@@ -126,7 +126,7 @@ IRIUN_NOTE = (
     "(3) Connect phone via USB or same Wi-Fi. (4) Select index 1 or 2 below and click Test."
 )
 AUTO_BACKEND = "Auto (try all backends)"
-AUTO_CALIB_PREVIEW_PAUSE_SEC = 1.5
+AUTO_CALIB_PREVIEW_PAUSE_SEC = 0.25
 AUTO_CALIB_MAX_ATTEMPTS = 2
 PERSISTENT_KEYS = (
     "camera_kind",
@@ -892,7 +892,7 @@ def _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder,
             else ("Covered (+3)" if q_stat == "covered" else "On Board")
         )
         st.caption(
-            f"📏 **Custom Prototype Scoring:** Own Coin +1 | Opponent Coin 0 | Covered Queen +3 | Foul -1  ·  👑 Queen: **{q_label}**"
+            f"📏 **Scoring:** Pocketed coin credits its color's player (+1) | Covered Queen +3 | Foul -1  ·  👑 Queen: **{q_label}**"
         )
         p1_active = (tm.current_turn == "player1")
         card_p1, card_p2 = st.columns(2)
@@ -956,7 +956,7 @@ def _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder,
                     if retained:
                         st.success(f"✅ **VALID SHOT — COIN POCKETED{man_tag}:** {', '.join(pockets).title()} | Delta: {delta:+d} | Turn retained.")
                     else:
-                        st.info(f"✅ **VALID SHOT — OPPONENT COIN / UNCOVERED{man_tag}:** {', '.join(pockets).title()} | Delta: {delta:+d} (no transfer) | Turn passed.")
+                        st.info(f"✅ **VALID SHOT — OPPONENT COIN / UNCOVERED{man_tag}:** {', '.join(pockets).title()} | Shooter delta: {delta:+d}; coin's color owner receives the point. Turn passed.")
                 else:
                     st.info(f"✅ **VALID SHOT (No Coin Pocketed){man_tag}:** Turn handed over according to Custom Prototype Scoring.")
             ev = s_rec.get("evidence_path")
@@ -1006,7 +1006,7 @@ def _render_live_scoreboard_view(game, pipeline, turn_holder, scoreboard_holder,
                     if last_retained:
                         st.success(f"✅ **VALID SHOT — COIN POCKETED:** {', '.join(pockets).title()} | Delta: {last_delta:+d} | Turn retained.")
                     else:
-                        st.info(f"✅ **VALID SHOT — OPPONENT COIN / UNCOVERED:** {', '.join(pockets).title()} | Score delta: {last_delta:+d} (no transfer) | Turn passed.")
+                        st.info(f"✅ **VALID SHOT — OPPONENT COIN / UNCOVERED:** {', '.join(pockets).title()} | Shooter delta: {last_delta:+d}; coin's color owner receives the point. Turn passed.")
                 else:
                     st.info("✅ **VALID SHOT (No Coin Pocketed):** Turn handed over to opponent according to Custom Prototype Scoring.")
 
@@ -1377,7 +1377,13 @@ def _run_live(pipeline: "FairStrikePipeline | None", max_frames: int, image_hold
                 )
                 cal_res = auto_calibrate_from_camera(
                     manager,
-                    AutoCalibrationConfig(preview_pause_sec=AUTO_CALIB_PREVIEW_PAUSE_SEC),
+                    AutoCalibrationConfig(
+                        target_frames=12,
+                        max_frames=24,
+                        min_accepted=6,
+                        timeout_sec=6.0,
+                        preview_pause_sec=AUTO_CALIB_PREVIEW_PAUSE_SEC,
+                    ),
                 )
                 if cal_res.locked:
                     break
@@ -1449,7 +1455,9 @@ def _run_live(pipeline: "FairStrikePipeline | None", max_frames: int, image_hold
         for iter_idx in range(max_frames):
             t_iter_start = time.perf_counter()
             if hasattr(manager, "read_pending_frames"):
-                frames_batch = manager.read_pending_frames(max_batch=16)
+                # Smaller batches reduce the time the UI can sit on an old frame
+                # while the CPU catches up with a busy camera queue.
+                frames_batch = manager.read_pending_frames(max_batch=4)
                 if not frames_batch:
                     st_stat = getattr(manager, "last_frame_status", "READ_FAILED")
                     st_code = getattr(st_stat, "value", str(st_stat))
@@ -1515,10 +1523,12 @@ def _run_live(pipeline: "FairStrikePipeline | None", max_frames: int, image_hold
             state_changed = (cur_fsm_state != _prev_fsm_state)
             _prev_fsm_state = cur_fsm_state
 
-            if (shot_completed_in_batch or state_changed or iter_idx % 3 == 0) and turn_holder and scoreboard_holder and ledger_holder:
+            # Streamlit component redraws are expensive; keep the live image/status
+            # responsive while refreshing the heavier scoreboard less often.
+            if (shot_completed_in_batch or state_changed or iter_idx % 8 == 0) and turn_holder and scoreboard_holder and ledger_holder:
                 _render_live_scoreboard_view(pipeline.game, pipeline, turn_holder, scoreboard_holder, ledger_holder, result)
 
-            if diag_holder is not None and (shot_completed_in_batch or state_changed or iter_idx % 5 == 0):
+            if diag_holder is not None and (shot_completed_in_batch or state_changed or iter_idx % 16 == 0):
                 _render_diagnostics_panel(result, pipeline.game, pipeline, diag_holder)
 
             if elapsed < 0.025 and len(frames_batch) == 1:
@@ -2489,7 +2499,7 @@ def page_scoreboard_turn() -> None:
     tm.score_player1 = game.score_player1
     tm.score_player2 = game.score_player2
     st.caption(
-        f"📏 **Custom Prototype Scoring Policy:** Own Coin +1 | Opponent Coin 0 (no transfer) | "
+        f"📏 **Scoring Policy:** Pocketed coin credits its color's player (+1) | "
         f"Covered Queen +3 | Confirmed Foul -1  ·  👑 Queen Status: **{tm.queen_status.replace('_', ' ').title()}**"
     )
 

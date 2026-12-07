@@ -146,12 +146,12 @@ def test_04_aayushi_pockets_two_white_coins(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Scenarios 5 & 6: Opponent coin pocketed (no transfer) & clean miss
+# Scenarios 5 & 6: Opponent coin credits its color owner & clean miss
 # ---------------------------------------------------------------------------
 
-def test_05_opponent_coin_pocketed_no_score_transfer_and_switches_turn(tmp_path):
+def test_05_opponent_coin_credits_color_owner_and_switches_turn(tmp_path):
     game, pipe, _, _ = _make_match(tmp_path, starting="player1")
-    # Aarushi (Black) pockets White coin -> NO point to Aayushi, turn switches to Aayushi
+    # Aarushi (Black) pockets White coin -> point to Aayushi, turn switches to Aayushi
     res1 = _play_shot(
         pipe,
         start_xy=(300, 520),
@@ -166,11 +166,11 @@ def test_05_opponent_coin_pocketed_no_score_transfer_and_switches_turn(tmp_path)
         coins_after=[("black", (420, 320))],
     )
     assert res1.shot.pocketed_coins == ["white"]
-    assert game.score_player1 == 0 and game.score_player2 == 0
-    assert game.shots[-1]["score_delta"] == 0
+    assert game.score_player1 == 0 and game.score_player2 == 1
+    assert game.shots[-1]["score_delta"] == -1
     assert game.current_turn == "player2"
 
-    # Aayushi (White) pockets Black coin -> NO point to Aarushi, turn switches back to Aarushi
+    # Aayushi (White) pockets Black coin -> point to Aarushi, turn switches back to Aarushi
     res2 = _play_shot(
         pipe,
         start_xy=(300, 80),
@@ -186,7 +186,7 @@ def test_05_opponent_coin_pocketed_no_score_transfer_and_switches_turn(tmp_path)
         coins_after=[],
     )
     assert res2.shot.pocketed_coins == ["black"]
-    assert game.score_player1 == 0 and game.score_player2 == 0
+    assert game.score_player1 == 1 and game.score_player2 == 1
     assert game.current_turn == "player1"
 
 
