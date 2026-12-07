@@ -25,3 +25,9 @@ Thumbs.db
 
 # Local pre-change project archives (may contain user data)
 /project_backups/
+
+.env
+serviceAccountKey.json
+.venv/
+__pycache__/
+*.pyc
